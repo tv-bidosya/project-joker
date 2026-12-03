@@ -5,6 +5,7 @@ const PhoneTable = preload("res://Scripts/ui/MobileTableLayout.gd")
 
 const PLAYER_NAMES := ["Андрей", "Rhysand", "Azriel", "Cassian"]
 const HUMAN_PLAYER_INDEX := 0
+const FourPlayerSchedule = preload("res://Scripts/core/FourPlayerSchedule.gd")
 const NORMAL_ROUND_COUNT := 13
 const DARK_ROUND_COUNT := 5
 const NO_TRUMP_ROUND_COUNT := 4
@@ -691,6 +692,7 @@ var statistics_return_to_profile := false
 var loopback_network_test
 var steam_p2p_match
 var remote_enet_match
+var remote_lan_test_host := ""
 var remote_account_id := ""
 var remote_account_device_token := ""
 var remote_account_recovery_code := ""
@@ -2138,7 +2140,7 @@ func _create_stage_announcement_overlay() -> void:
 	content.add_child(stage_announcement_bottom_line)
 
 
-func _show_stage_announcement_if_needed(round_type: int, round_number: int) -> void:
+func _show_stage_announcement_if_needed(round_type: int, round_number: int, match_mode: String = FourPlayerSchedule.CLASSIC) -> void:
 	if round_number <= 0 or not is_instance_valid(stage_announcement_overlay):
 		return
 	if round_number < last_announced_round_number:
@@ -2149,21 +2151,12 @@ func _show_stage_announcement_if_needed(round_type: int, round_number: int) -> v
 	last_announced_round_number = round_number
 	# Only announce the first deal of a special stage, never a resumed
 	# mid-stage deal or the ordinary deals at the beginning of a party.
-	if stage_changed and round_number == _get_stage_first_round_number(round_type):
+	if stage_changed and round_number == _get_stage_first_round_number(round_type, match_mode):
 		_show_stage_announcement(round_type)
 
 
-func _get_stage_first_round_number(round_type: int) -> int:
-	match round_type:
-		Round.RoundType.DARK:
-			return NORMAL_ROUND_COUNT + 1
-		Round.RoundType.NO_TRUMP:
-			return NORMAL_ROUND_COUNT + DARK_ROUND_COUNT + 1
-		Round.RoundType.GOLDEN:
-			return NORMAL_ROUND_COUNT + DARK_ROUND_COUNT + NO_TRUMP_ROUND_COUNT + 1
-		Round.RoundType.MISERE:
-			return NORMAL_ROUND_COUNT + DARK_ROUND_COUNT + NO_TRUMP_ROUND_COUNT + GOLDEN_ROUND_COUNT + 1
-	return -1
+func _get_stage_first_round_number(round_type: int, match_mode: String = FourPlayerSchedule.CLASSIC) -> int:
+	return -1 if round_type == Round.RoundType.NORMAL else FourPlayerSchedule.stage_start(match_mode, round_type)
 
 
 func _show_stage_announcement(round_type: int) -> void:
@@ -2705,6 +2698,15 @@ func _build_online_open_tables_tab() -> void:
 	if remote_enet_match != null:
 		remote_status = str(remote_enet_match.status_text)
 	_add_menu_label(remote_status, 15, Color(0.72, 0.9, 0.62, 1.0))
+	if OS.has_feature("turbo_lan_test") and (remote_enet_match == null or not remote_enet_match.is_running()):
+		var host_edit := LineEdit.new()
+		host_edit.name = "RemoteLanTestHost"
+		host_edit.placeholder_text = tr("REMOTE_LAN_TEST_ADDRESS")
+		host_edit.text = remote_lan_test_host
+		host_edit.max_length = 15
+		host_edit.custom_minimum_size.y = 52.0
+		host_edit.text_changed.connect(func(value: String): remote_lan_test_host = value.strip_edges())
+		menu_content.add_child(host_edit)
 	var action_grid := _create_online_action_grid()
 	if remote_enet_match == null or not remote_enet_match.is_running():
 		_add_online_action_tile(action_grid, "Подключиться к серверу", _on_connect_remote_enet_pressed, true)
@@ -2784,6 +2786,9 @@ func _add_remote_lobby_card(summary: Dictionary, parent: Container) -> void:
 	content.add_child(title)
 	var state_text := tr("идёт партия") if state == "playing" else tr("завершена") if state == "finished" else tr("ожидает игроков")
 	var game_type_text := tr("Рейтинг") if str(summary.get("game_type", "casual")) == "ranked" else tr("Обычная")
+	var room_mode := str(summary.get("match_mode", ""))
+	if FourPlayerSchedule.is_casual_only(room_mode):
+		game_type_text = _remote_alternate_mode_label(room_mode)
 	var details := Label.new()
 	details.text = "%s · %s · %d/%d\n%s: %s" % [
 		game_type_text,
@@ -2810,7 +2815,22 @@ func _add_remote_lobby_card(summary: Dictionary, parent: Container) -> void:
 	content.add_child(button_row)
 
 
+func _get_remote_game_server_host() -> String:
+	if not OS.has_feature("turbo_lan_test"):
+		return REMOTE_GAME_SERVER_HOST
+	if not remote_lan_test_host.is_valid_ip_address() or ":" in remote_lan_test_host:
+		return ""
+	var parts := remote_lan_test_host.split(".")
+	var first := int(parts[0])
+	var second := int(parts[1])
+	return remote_lan_test_host if first == 10 or (first == 172 and second >= 16 and second <= 31) or (first == 192 and second == 168) else ""
+
+
 func _on_connect_remote_enet_pressed() -> void:
+	var host := _get_remote_game_server_host()
+	if host.is_empty():
+		remote_enet_match._set_status(tr("REMOTE_LAN_TEST_ADDRESS"))
+		return
 	var return_tab := online_hub_tab if online_hub_is_open else OnlineHubTab.OPEN_TABLES
 	remote_enet_lobby_is_open = false
 	remote_enet_table_presentation = false
@@ -2819,7 +2839,7 @@ func _on_connect_remote_enet_pressed() -> void:
 	steam_p2p_main_table_presentation = false
 	remote_enet_match.account_avatar_index = configured_avatar_indices[HUMAN_PLAYER_INDEX] if configured_avatar_indices[HUMAN_PLAYER_INDEX] < BUILT_IN_AVATAR_COUNT else 0
 	remote_enet_match.start_client(
-		REMOTE_GAME_SERVER_HOST,
+		_get_remote_game_server_host(),
 		REMOTE_GAME_SERVER_PORT,
 		configured_player_names[HUMAN_PLAYER_INDEX],
 		remote_enet_session_token,
@@ -2933,6 +2953,11 @@ func _show_remote_create_lobby_menu() -> void:
 	remote_room_match_mode_selector.name = "RemoteRoomMatchModeSelector"
 	remote_room_match_mode_selector.add_item(tr("Классическая · каждый за себя"), 0)
 	remote_room_match_mode_selector.add_item(tr("Командная 2×2 · партнёры напротив"), 1)
+	if remote_enet_match != null and remote_enet_match.server_supports_four_turbo:
+		remote_room_match_mode_selector.add_item(tr("REMOTE_TURBO_MODE"), 2)
+	if remote_enet_match != null and remote_enet_match.server_supports_four_extended:
+		remote_room_match_mode_selector.add_item(tr("REMOTE_EXTENDED_MODE"), 3)
+	remote_room_match_mode_selector.item_selected.connect(_on_remote_room_match_mode_selected)
 	remote_room_match_mode_selector.custom_minimum_size = Vector2(0.0, 52.0)
 	remote_room_match_mode_selector.add_theme_font_size_override("font_size", 19)
 	menu_content.add_child(remote_room_match_mode_selector)
@@ -2967,6 +2992,29 @@ func _on_remote_private_toggled(enabled: bool) -> void:
 			remote_room_password_edit.text = ""
 
 
+func _on_remote_room_match_mode_selected(_selected_index: int) -> void:
+	if not is_instance_valid(remote_room_game_type_selector):
+		return
+	var casual_only := FourPlayerSchedule.is_casual_only(_get_remote_selected_mode(remote_room_match_mode_selector))
+	if casual_only:
+		remote_room_game_type_selector.select(0)
+	remote_room_game_type_selector.set_item_disabled(1, casual_only)
+	_on_remote_room_game_type_selected(remote_room_game_type_selector.selected)
+
+
+func _get_remote_selected_mode(selector: OptionButton) -> String:
+	if is_instance_valid(selector):
+		match selector.get_selected_id():
+			1: return FourPlayerSchedule.TEAMS
+			2: return FourPlayerSchedule.TURBO
+			3: return FourPlayerSchedule.EXTENDED
+	return FourPlayerSchedule.CLASSIC
+
+
+func _remote_alternate_mode_label(mode: String) -> String:
+	return tr("REMOTE_EXTENDED_MODE") if mode == FourPlayerSchedule.EXTENDED else tr("REMOTE_TURBO_MODE")
+
+
 func _on_remote_room_game_type_selected(selected_index: int) -> void:
 	var is_ranked := selected_index == 1
 	if is_instance_valid(remote_room_fill_bots_toggle):
@@ -2985,7 +3033,7 @@ func _on_create_remote_lobby_pressed() -> void:
 	if is_private and password.is_empty():
 		remote_room_password_edit.placeholder_text = tr("Введите пароль")
 		return
-	var match_mode := SteamBridge.MATCH_MODE_TEAMS_2V2 if is_instance_valid(remote_room_match_mode_selector) and remote_room_match_mode_selector.get_selected_id() == 1 else SteamBridge.MATCH_MODE_CLASSIC
+	var match_mode := _get_remote_selected_mode(remote_room_match_mode_selector)
 	var fill_with_bots := is_instance_valid(remote_room_fill_bots_toggle) and remote_room_fill_bots_toggle.button_pressed
 	var bot_difficulty := remote_room_bot_difficulty_selector.get_selected_id() if is_instance_valid(remote_room_bot_difficulty_selector) else 1
 	var game_type := "ranked" if is_instance_valid(remote_room_game_type_selector) and remote_room_game_type_selector.get_selected_id() == 1 else "casual"
@@ -3039,6 +3087,9 @@ func _show_remote_enet_lobby() -> void:
 			remote_lobby_game_type_selector.add_item(tr("Обычная"), 0)
 			remote_lobby_game_type_selector.add_item(tr("Рейтинговая"), 1)
 			remote_lobby_game_type_selector.select(1 if remote_enet_match.current_room_game_type == "ranked" else 0)
+			var room_mode: String = remote_enet_match.current_room_match_mode
+			var casual_only := FourPlayerSchedule.is_casual_only(room_mode)
+			remote_lobby_game_type_selector.disabled = casual_only
 			remote_lobby_game_type_selector.custom_minimum_size = Vector2(260.0, 58.0)
 			remote_lobby_game_type_selector.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			remote_lobby_game_type_selector.add_theme_font_size_override("font_size", 18)
@@ -3047,7 +3098,12 @@ func _show_remote_enet_lobby() -> void:
 			remote_lobby_match_mode_selector.name = "RemoteLobbyMatchModeSelector"
 			remote_lobby_match_mode_selector.add_item(tr("Классическая"), 0)
 			remote_lobby_match_mode_selector.add_item(tr("Командная 2×2"), 1)
-			remote_lobby_match_mode_selector.select(1 if remote_enet_match.current_room_match_mode == SteamBridge.MATCH_MODE_TEAMS_2V2 else 0)
+			if casual_only:
+				remote_lobby_match_mode_selector.add_item(_remote_alternate_mode_label(room_mode), 3 if room_mode == FourPlayerSchedule.EXTENDED else 2)
+				remote_lobby_match_mode_selector.select(2)
+				remote_lobby_match_mode_selector.disabled = true
+			else:
+				remote_lobby_match_mode_selector.select(1 if remote_enet_match.current_room_match_mode == SteamBridge.MATCH_MODE_TEAMS_2V2 else 0)
 			remote_lobby_match_mode_selector.custom_minimum_size = Vector2(260.0, 58.0)
 			remote_lobby_match_mode_selector.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			remote_lobby_match_mode_selector.add_theme_font_size_override("font_size", 18)
@@ -3078,6 +3134,8 @@ func _show_remote_enet_lobby() -> void:
 			remote_lobby_bot_difficulty_selector.item_selected.connect(_on_remote_lobby_settings_changed.unbind(1))
 		else:
 			var mode_text := tr("Командная 2×2") if remote_enet_match.current_room_match_mode == SteamBridge.MATCH_MODE_TEAMS_2V2 else tr("Классическая")
+			if FourPlayerSchedule.is_casual_only(remote_enet_match.current_room_match_mode):
+				mode_text = _remote_alternate_mode_label(remote_enet_match.current_room_match_mode)
 			var game_type_text := tr("Рейтинговая") if remote_enet_match.current_room_game_type == "ranked" else tr("Обычная")
 			var bots_text := tr("с ботами на свободных местах") if remote_enet_match.current_room_fill_empty_seats_with_bots else tr("только четыре игрока")
 			_add_menu_label(tr("%s · режим: %s · %s") % [game_type_text, mode_text, bots_text], 17, Color(0.95, 0.89, 0.7, 1.0))
@@ -3086,6 +3144,12 @@ func _show_remote_enet_lobby() -> void:
 	var has_table: bool = remote_enet_match != null and (not remote_enet_match.get_test_table_snapshot().is_empty() or remote_enet_match.is_first_turn_roll_active())
 	var actions := _create_online_action_grid()
 	if remote_enet_match != null and remote_enet_match.lobby_round_started:
+		var early_vote: Dictionary = remote_enet_match.early_reconnect_decision
+		if bool(early_vote.get("available", false)):
+			var required := int(early_vote.get("required_votes", 0))
+			_add_online_action_tile(actions, tr("REMOTE_EARLY_VOTE_CANCEL") % [int(early_vote.get("cancel_votes", 0)), required], _on_remote_early_reconnect_vote.bind("cancel"))
+			if bool(early_vote.get("allows_bot", false)):
+				_add_online_action_tile(actions, tr("REMOTE_EARLY_VOTE_BOT") % [int(early_vote.get("bot_votes", 0)), required], _on_remote_early_reconnect_vote.bind("bot"))
 		var open_table_button := _add_online_action_tile(actions, "Открыть игровой стол", _on_open_network_table_pressed, true)
 		open_table_button.disabled = not has_table
 		if remote_enet_match.is_host() and remote_enet_match.is_match_finished():
@@ -3176,6 +3240,11 @@ func _on_remote_ready_pressed() -> void:
 		remote_enet_match.set_ready(not remote_enet_match.client_ready)
 
 
+func _on_remote_early_reconnect_vote(vote: String) -> void:
+	if remote_enet_match != null:
+		remote_enet_match.submit_early_reconnect_vote(vote)
+
+
 func _on_remote_start_match_pressed() -> void:
 	if remote_enet_match != null:
 		remote_enet_match.start_match()
@@ -3193,7 +3262,7 @@ func _on_remote_return_to_lobby_pressed() -> void:
 func _on_remote_lobby_settings_changed() -> void:
 	if remote_enet_match == null or not remote_enet_match.is_host():
 		return
-	var match_mode := SteamBridge.MATCH_MODE_TEAMS_2V2 if is_instance_valid(remote_lobby_match_mode_selector) and remote_lobby_match_mode_selector.get_selected_id() == 1 else SteamBridge.MATCH_MODE_CLASSIC
+	var match_mode := _get_remote_selected_mode(remote_lobby_match_mode_selector)
 	var fill_with_bots := is_instance_valid(remote_lobby_fill_bots_toggle) and remote_lobby_fill_bots_toggle.button_pressed
 	var bot_difficulty := remote_lobby_bot_difficulty_selector.get_selected_id() if is_instance_valid(remote_lobby_bot_difficulty_selector) else 1
 	var game_type := "ranked" if is_instance_valid(remote_lobby_game_type_selector) and remote_lobby_game_type_selector.get_selected_id() == 1 else "casual"
@@ -3302,6 +3371,9 @@ func _on_remote_enet_room_left() -> void:
 
 
 func _refresh_remote_enet_status() -> void:
+	if remote_enet_match != null and remote_enet_match.early_match_cancelled and (_is_remote_enet_main_table_active() or (remote_enet_table_presentation and is_instance_valid(network_table_view) and network_table_view.visible)):
+		_on_close_network_table_pressed()
+		return
 	if remote_enet_lobby_is_open and is_instance_valid(menu_overlay) and menu_overlay.visible and not _is_remote_enet_main_table_active():
 		call_deferred("_show_remote_enet_lobby")
 	elif online_hub_is_open:
@@ -4657,7 +4729,8 @@ func _refresh_network_main_table() -> void:
 			_play_sound(SoundEffect.DEAL)
 			_show_stage_announcement_if_needed(
 				int(round_data.get("round_type", Round.RoundType.NORMAL)),
-				round_number
+				round_number,
+				str(snapshot.get("match_mode", FourPlayerSchedule.CLASSIC))
 			)
 		network_visual_round_number = round_number
 		network_collected_trick_key = ""
@@ -4768,6 +4841,8 @@ func _refresh_network_main_header(snapshot: Dictionary, round_data: Dictionary, 
 			action_text_network = tr("ACTION_PREMOVE_CONFIRM")
 	elif not bool(undo_state.get("pending", false)) and state == Round.State.FINISHED:
 		action_text_network = tr("ACTION_ROUND_FINISHED")
+	if _is_remote_enet_main_table_active() and bool(remote_enet_match.early_reconnect_decision.get("available", false)):
+		action_text_network = tr("REMOTE_EARLY_OPEN_ROOM")
 	action_label.visible = true
 	action_label.text = action_text_network
 
@@ -5823,7 +5898,9 @@ func _refresh_network_main_score_sheet(snapshot: Dictionary, round_data: Diction
 			var completed_round: Dictionary = completed_round_variant
 			completed_rounds[int(completed_round.get("round_number", 0))] = completed_round
 
-	score_sheet_title.text = tr("SCORE_SHEET_NETWORK_TITLE") % [completed_rounds.size(), TOTAL_ROUND_COUNT]
+	var match_mode := str(snapshot.get("match_mode", FourPlayerSchedule.CLASSIC))
+	var total_rounds := FourPlayerSchedule.round_count(match_mode)
+	score_sheet_title.text = tr("SCORE_SHEET_NETWORK_TITLE") % [completed_rounds.size(), total_rounds]
 	var header_row := _create_score_sheet_row()
 	_add_score_sheet_cell(header_row, tr("SCORE_SHEET_COL_NUMBER"), true, false, false, SCORE_SHEET_NUMBER_COLUMN_WIDTH)
 	_add_score_sheet_cell(header_row, tr("SCORE_SHEET_COL_MODE"), true, false, false, SCORE_SHEET_MODE_COLUMN_WIDTH)
@@ -5836,8 +5913,8 @@ func _refresh_network_main_score_sheet(snapshot: Dictionary, round_data: Diction
 	score_sheet_grid.add_child(header_row)
 
 	var current_round_number := int(round_data.get("number", 0))
-	for round_number in range(1, TOTAL_ROUND_COUNT + 1):
-		var round_plan := _get_planned_round(round_number)
+	for round_number in range(1, total_rounds + 1):
+		var round_plan := _get_planned_round(round_number, match_mode)
 		var has_completed_round := completed_rounds.has(round_number)
 		var is_current_round := round_number == current_round_number and not has_completed_round
 		var is_future_round := round_number > current_round_number
@@ -7076,7 +7153,7 @@ func _format_standing_joker_statistics(standing: Dictionary, bbcode_safe := fals
 
 func _is_network_full_game_complete(snapshot: Dictionary) -> bool:
 	var completed_rounds: Variant = snapshot.get("completed_rounds", [])
-	return completed_rounds is Array and (completed_rounds as Array).size() >= TOTAL_ROUND_COUNT
+	return completed_rounds is Array and (completed_rounds as Array).size() >= FourPlayerSchedule.round_count(str(snapshot.get("match_mode", FourPlayerSchedule.CLASSIC)))
 
 
 func _get_network_final_result_lines(snapshot: Dictionary) -> PackedStringArray:
@@ -8224,9 +8301,13 @@ func _format_reward_items(items: Array) -> String:
 func _on_connect_account_pressed() -> void:
 	if remote_enet_match == null:
 		return
+	if _get_remote_game_server_host().is_empty():
+		if is_instance_valid(account_status_label):
+			account_status_label.text = tr("REMOTE_LAN_TEST_ADDRESS")
+		return
 	remote_enet_match.account_avatar_index = configured_avatar_indices[HUMAN_PLAYER_INDEX] if configured_avatar_indices[HUMAN_PLAYER_INDEX] < BUILT_IN_AVATAR_COUNT else 0
 	remote_enet_match.start_client(
-		REMOTE_GAME_SERVER_HOST,
+		_get_remote_game_server_host(),
 		REMOTE_GAME_SERVER_PORT,
 		configured_player_names[HUMAN_PLAYER_INDEX],
 		remote_enet_session_token,
@@ -8243,6 +8324,9 @@ func _on_connect_account_pressed() -> void:
 func _on_restore_account_pressed() -> void:
 	if remote_enet_match == null or not is_instance_valid(account_id_input) or not is_instance_valid(account_recovery_input):
 		return
+	if _get_remote_game_server_host().is_empty():
+		account_status_label.text = tr("REMOTE_LAN_TEST_ADDRESS")
+		return
 	var recovery_id := account_id_input.text.strip_edges()
 	var recovery_code := account_recovery_input.text.strip_edges()
 	if recovery_id.is_empty() or recovery_code.is_empty():
@@ -8250,7 +8334,7 @@ func _on_restore_account_pressed() -> void:
 		return
 	remote_account_recovery_code = recovery_code
 	remote_enet_match.start_client(
-		REMOTE_GAME_SERVER_HOST,
+		_get_remote_game_server_host(),
 		REMOTE_GAME_SERVER_PORT,
 		configured_player_names[HUMAN_PLAYER_INDEX],
 		"",
@@ -13964,53 +14048,22 @@ func _refresh_score_sheet() -> void:
 		score_sheet_grid.add_child(team_row)
 
 
-func _get_planned_round(round_number: int) -> Dictionary:
-	var round_index := round_number - 1
-
-	if round_index < NORMAL_ROUND_COUNT:
-		var cards_per_player := round_index + 1 if round_index < 8 else 9
-		var trump_name := tr("SCORE_SHEET_RANDOM_TRUMP") if round_index < 8 else _get_localized_trump_name(_get_fixed_trump_for_special_round(round_index - 8))
-		return {
-			"label": tr("SCORE_SHEET_ROUND_PROGRESS") % [tr("ROUND_NORMAL"), round_index + 1, NORMAL_ROUND_COUNT],
-			"cards_per_player": cards_per_player,
-			"trump_name": trump_name,
-			"uses_bids": true
-		}
-
-	round_index -= NORMAL_ROUND_COUNT
-	if round_index < DARK_ROUND_COUNT:
-		return {
-			"label": (tr("SCORE_SHEET_ROUND_PROGRESS") % [tr("ROUND_DARK"), round_index + 1, DARK_ROUND_COUNT]) + tr("SCORE_SHEET_BLIND_SUFFIX"),
-			"cards_per_player": 9,
-			"trump_name": _get_localized_trump_name(_get_fixed_trump_for_special_round(round_index)),
-			"uses_bids": true
-		}
-
-	round_index -= DARK_ROUND_COUNT
-	if round_index < NO_TRUMP_ROUND_COUNT:
-		return {
-			"label": tr("SCORE_SHEET_ROUND_PROGRESS") % [tr("ROUND_NO_TRUMP"), round_index + 1, NO_TRUMP_ROUND_COUNT],
-			"cards_per_player": 9,
-			"trump_name": tr("TRUMP_NONE_NAME"),
-			"uses_bids": true
-		}
-
-	round_index -= NO_TRUMP_ROUND_COUNT
-	if round_index < GOLDEN_ROUND_COUNT:
-		return {
-			"label": (tr("SCORE_SHEET_ROUND_PROGRESS") % [tr("ROUND_GOLDEN"), round_index + 1, GOLDEN_ROUND_COUNT]) + tr("SCORE_SHEET_NO_BIDS_SUFFIX"),
-			"cards_per_player": 9,
-			"trump_name": _get_localized_trump_name(_get_fixed_trump_for_special_round(round_index)),
-			"uses_bids": false
-		}
-
-	round_index -= GOLDEN_ROUND_COUNT
-	return {
-		"label": (tr("SCORE_SHEET_ROUND_PROGRESS") % [tr("ROUND_MISERE"), round_index + 1, MISERE_ROUND_COUNT]) + tr("SCORE_SHEET_NO_BIDS_SUFFIX"),
-		"cards_per_player": 9,
-		"trump_name": _get_localized_trump_name(_get_fixed_trump_for_special_round(round_index)),
-		"uses_bids": false
-	}
+func _get_planned_round(round_number: int, match_mode: String = FourPlayerSchedule.CLASSIC) -> Dictionary:
+	var plan := FourPlayerSchedule.round_plan(match_mode, round_number)
+	if plan.is_empty():
+		return plan
+	var round_type := int(plan["round_type"])
+	var labels := ["ROUND_NORMAL", "ROUND_DARK", "ROUND_NO_TRUMP", "ROUND_GOLDEN", "ROUND_MISERE"]
+	var stage := FourPlayerSchedule.STAGES.find(round_type)
+	var label := tr("SCORE_SHEET_ROUND_PROGRESS") % [tr(labels[stage]), plan["stage_number"], plan["stage_count"]]
+	if round_type == Round.RoundType.DARK:
+		label += tr("SCORE_SHEET_BLIND_SUFFIX")
+	elif not bool(plan["uses_bids"]):
+		label += tr("SCORE_SHEET_NO_BIDS_SUFFIX")
+	var trump := int(plan["trump"])
+	plan["label"] = label
+	plan["trump_name"] = tr("SCORE_SHEET_RANDOM_TRUMP") if trump == Round.TrumpSuit.RANDOM else _get_localized_trump_name(trump)
+	return plan
 
 
 func _get_trump_name_from_suit(trump: Round.TrumpSuit) -> String:

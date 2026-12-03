@@ -5,6 +5,7 @@ const TABLE_CARD := Vector2(142, 194)
 const HAND_LEFT := 340.0
 const HAND_RIGHT := 390.0
 const SAFE_LEFT := 64.0
+const OPPONENT_CARD_GAP := 8.0
 static var panel_cache: Dictionary = {}
 static var portrait_material: ShaderMaterial
 
@@ -78,11 +79,13 @@ static func avatar_style(active: bool) -> StyleBoxFlat:
 	panel_cache[key] = style
 	return style
 
-static func player(main: Control, panel: Control, slot: int) -> void:
-	var size := main.get_viewport_rect().size
+static func _player_box(size: Vector2, slot: int) -> Rect2:
 	var middle := size.x * 0.5
 	var boxes := [Rect2(middle - 138, size.y - 402, 358, 94), Rect2(SAFE_LEFT + 16, 350, 440, 186), Rect2(middle - 138, 112, 342, 108), Rect2(size.x - 466, 350, 440, 186)]
-	rect(panel, boxes[slot])
+	return boxes[slot]
+
+static func player(main: Control, panel: Control, slot: int) -> void:
+	rect(panel, _player_box(main.get_viewport_rect().size, slot))
 
 static func avatar(main: Control, badge: Control, slot: int) -> void:
 	var size := main.get_viewport_rect().size
@@ -97,9 +100,15 @@ static func trick(main: Control, card: Control, slot: int) -> void:
 	rect(card, boxes[slot])
 
 static func backs(main: Control, holder: Control, slot: int) -> void:
-	var width := main.get_viewport_rect().size.x
-	var boxes := [Rect2(), Rect2(SAFE_LEFT + 480, 370, 72, 124), Rect2(width * 0.5 + 212, 134, 152, 80), Rect2(width - 552, 370, 72, 124)]
-	rect(holder, boxes[slot])
+	if slot < 1 or slot > 3:
+		return
+	var panel := _player_box(main.get_viewport_rect().size, slot)
+	var stack_size := Vector2(152.0, 80.0) if slot == 2 else Vector2(72.0, 124.0)
+	var x := panel.end.x + OPPONENT_CARD_GAP
+	if slot == 3:
+		x = panel.position.x - OPPONENT_CARD_GAP - stack_size.x
+	var y := panel.position.y + (22.0 if slot == 2 else 20.0)
+	rect(holder, Rect2(Vector2(x, y), stack_size))
 	for index in holder.get_child_count():
 		var card: Control = holder.get_child(index)
 		card.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)

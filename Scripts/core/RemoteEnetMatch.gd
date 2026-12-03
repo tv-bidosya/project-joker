@@ -15,6 +15,7 @@ signal room_left
 
 const DEFAULT_HOST := "130.61.155.173"
 const DEFAULT_PORT := 8765
+const Schedule = preload("res://Scripts/core/FourPlayerSchedule.gd")
 const PROTOCOL_VERSION := 7
 const PLAYER_COUNT := 4
 const REQUEST_RETRY_SECONDS := 1.0
@@ -58,6 +59,10 @@ var current_room_name := ""
 var current_room_is_private := false
 var current_room_owner_player_index := -1
 var current_room_match_mode := "classic"
+var server_supports_four_turbo := false
+var server_supports_four_extended := false
+var early_reconnect_decision: Dictionary = {}
+var early_match_cancelled := false
 var current_room_game_type := "casual"
 var current_room_fill_empty_seats_with_bots := false
 var current_room_bot_difficulty := 1
@@ -132,6 +137,8 @@ func _disconnect_transport() -> void:
 
 func _reset_directory_state() -> void:
 	directory_ready = false
+	server_supports_four_turbo = false
+	server_supports_four_extended = false
 	lobbies.clear()
 
 
@@ -156,6 +163,8 @@ func _clear_current_room(clear_saved_credentials: bool) -> void:
 	lobby_seats.clear()
 	lobby_round_started = false
 	first_turn_roll_state.clear()
+	early_reconnect_decision.clear()
+	early_match_cancelled = false
 	if clear_saved_credentials:
 		session_token = ""
 		saved_room_id = 0
@@ -303,7 +312,7 @@ func is_match_finished() -> bool:
 		return false
 	var completed_rounds: Variant = client_snapshot.get("completed_rounds", [])
 	var round_data: Dictionary = client_snapshot.get("round", {})
-	return completed_rounds is Array and (completed_rounds as Array).size() >= 32 and int(round_data.get("state", Round.State.SETUP)) == Round.State.FINISHED
+	return completed_rounds is Array and (completed_rounds as Array).size() >= Schedule.round_count(str(client_snapshot.get("match_mode", current_room_match_mode))) and int(round_data.get("state", Round.State.SETUP)) == Round.State.FINISHED
 
 
 func return_finished_match_to_lobby() -> bool:
@@ -319,7 +328,7 @@ func _has_started_round() -> bool:
 func request_lobby_list() -> bool:
 	if peer == null or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED or not account_authenticated:
 		return false
-	return _send_message({"type": "directory_request", "protocol_version": PROTOCOL_VERSION}, 1)
+	return _send_message({"type": "directory_request", "protocol_version": PROTOCOL_VERSION, "supports_four_turbo": true, "supports_four_extended": true, "supports_early_reconnect_vote": true}, 1)
 
 
 func recover_account(recovery_account_id: String, recovery_code: String) -> bool:
@@ -377,6 +386,9 @@ func request_room_resync() -> bool:
 func create_lobby(room_name: String, is_private: bool, password: String = "", match_mode: String = "classic", fill_empty_seats_with_bots: bool = false, bot_difficulty: int = 1, game_type: String = "casual") -> bool:
 	if not is_directory_connected() or is_in_room():
 		return false
+	if (match_mode == Schedule.TURBO and not server_supports_four_turbo) or (match_mode == Schedule.EXTENDED and not server_supports_four_extended):
+		_set_status(tr("REMOTE_EXTENDED_CLIENT_REQUIRED") if match_mode == Schedule.EXTENDED else tr("REMOTE_TURBO_CLIENT_REQUIRED"))
+		return false
 	var clean_name := room_name.replace("\n", " ").replace("\r", " ").strip_edges().left(28)
 	var password_hash := password.sha256_text() if is_private and not password.is_empty() else ""
 	if is_private and password_hash.is_empty():
@@ -389,14 +401,22 @@ func create_lobby(room_name: String, is_private: bool, password: String = "", ma
 		"is_private": is_private,
 		"password_hash": password_hash,
 		"display_name": display_name,
-		"match_mode": "teams_2v2" if match_mode == "teams_2v2" else "classic",
-		"game_type": "ranked" if game_type == "ranked" else "casual",
-		"fill_empty_seats_with_bots": fill_empty_seats_with_bots if game_type != "ranked" else false,
+		"match_mode": Schedule.normalize(match_mode),
+		"game_type": "ranked" if game_type == "ranked" and not Schedule.is_casual_only(match_mode) else "casual",
+		"fill_empty_seats_with_bots": fill_empty_seats_with_bots if game_type != "ranked" or Schedule.is_casual_only(match_mode) else false,
 		"bot_difficulty": clampi(bot_difficulty, 0, 2)
 	}, 1)
 	if was_sent:
 		_set_status(tr("Создаю интернет-комнату…"))
 	return was_sent
+
+
+func submit_early_reconnect_vote(vote: String) -> bool:
+	if not is_in_room() or not lobby_round_started or not bool(early_reconnect_decision.get("available", false)):
+		return false
+	if vote != "cancel" and (vote != "bot" or not bool(early_reconnect_decision.get("allows_bot", false))):
+		return false
+	return _send_message({"type": "early_reconnect_vote", "vote": vote, "decision_id": str(early_reconnect_decision.get("decision_id", ""))}, 1)
 
 
 func join_lobby(room_id: int, password: String = "") -> bool:
@@ -441,9 +461,9 @@ func update_room_settings(match_mode: String, fill_empty_seats_with_bots: bool, 
 		return false
 	return _send_message({
 		"type": "update_room_settings",
-		"match_mode": "teams_2v2" if match_mode == "teams_2v2" else "classic",
-		"game_type": "ranked" if game_type == "ranked" else "casual",
-		"fill_empty_seats_with_bots": fill_empty_seats_with_bots if game_type != "ranked" else false,
+		"match_mode": Schedule.normalize(match_mode),
+		"game_type": "ranked" if game_type == "ranked" and not Schedule.is_casual_only(match_mode) else "casual",
+		"fill_empty_seats_with_bots": fill_empty_seats_with_bots if game_type != "ranked" or Schedule.is_casual_only(match_mode) else false,
 		"bot_difficulty": clampi(bot_difficulty, 0, 2)
 	}, 1)
 
@@ -724,6 +744,8 @@ func _handle_directory_state(message: Dictionary) -> void:
 		_rejected = true
 		_set_status(tr("Версия игры не совпадает с версией сервера."))
 		return
+	server_supports_four_turbo = bool(message.get("supports_four_turbo", false))
+	server_supports_four_extended = bool(message.get("supports_four_extended", false))
 	lobbies.clear()
 	var lobby_data: Variant = message.get("lobbies", [])
 	if lobby_data is Array:
@@ -798,6 +820,9 @@ func _store_lobby_state(message: Dictionary) -> void:
 	current_room_is_private = bool(message.get("is_private", current_room_is_private))
 	_store_room_settings(message)
 	lobby_round_started = bool(message.get("round_started", false))
+	var decision: Variant = message.get("early_reconnect_decision", {})
+	early_reconnect_decision = decision.duplicate(true) if decision is Dictionary else {}
+	early_match_cancelled = bool(message.get("early_reconnect_cancelled", false))
 	_store_first_turn_roll_state(message.get("first_turn_roll", {}))
 	if match_was_started and not lobby_round_started:
 		client_snapshot.clear()
@@ -827,6 +852,8 @@ func _get_room_visual_state_key() -> String:
 		"bot_difficulty": current_room_bot_difficulty,
 		"round_started": lobby_round_started,
 		"client_ready": client_ready,
+		"early_reconnect_decision": early_reconnect_decision,
+		"early_match_cancelled": early_match_cancelled,
 		"first_turn_roll": first_turn_roll_state,
 		"seats": lobby_seats
 	})
@@ -1093,9 +1120,7 @@ func _store_first_turn_roll_state(data: Variant) -> void:
 
 func _store_room_settings(message: Dictionary) -> void:
 	current_room_owner_player_index = int(message.get("owner_player_index", current_room_owner_player_index))
-	current_room_match_mode = str(message.get("match_mode", current_room_match_mode))
-	if current_room_match_mode != "teams_2v2":
-		current_room_match_mode = "classic"
+	current_room_match_mode = Schedule.normalize(str(message.get("match_mode", current_room_match_mode)))
 	current_room_game_type = "ranked" if str(message.get("game_type", current_room_game_type)) == "ranked" else "casual"
 	current_room_fill_empty_seats_with_bots = bool(message.get("fill_empty_seats_with_bots", current_room_fill_empty_seats_with_bots))
 	current_room_bot_difficulty = clampi(int(message.get("bot_difficulty", current_room_bot_difficulty)), 0, 2)
@@ -1116,7 +1141,9 @@ func _get_lobby_status() -> String:
 		if bool(seat.get("ready", seat.get("confirmed", false))):
 			ready_count += 1
 	var result := tr("Ты на месте %d. Игроков готово: %d/%d.") % [client_player_index + 1, ready_count, PLAYER_COUNT]
-	if is_first_turn_roll_active():
+	if early_match_cancelled:
+		result += " " + tr("REMOTE_EARLY_CANCELLED")
+	elif is_first_turn_roll_active():
 		result += " " + tr("Розыгрыш первого хода идёт")
 	elif lobby_round_started:
 		result += " " + tr("Партия началась.")
@@ -1131,6 +1158,16 @@ func _get_lobby_status() -> String:
 
 func _get_rejection_text(reason: String) -> String:
 	match reason:
+		"early_reconnect_unavailable":
+			return tr("REMOTE_EARLY_UNAVAILABLE")
+		"extended_client_required":
+			return tr("REMOTE_EXTENDED_CLIENT_REQUIRED")
+		"extended_fixed_at_creation":
+			return tr("REMOTE_EXTENDED_FIXED")
+		"turbo_client_required":
+			return tr("REMOTE_TURBO_CLIENT_REQUIRED")
+		"turbo_fixed_at_creation":
+			return tr("REMOTE_TURBO_FIXED")
 		"table_full":
 			return tr("Сейчас все четыре места заняты. Попробуй немного позже.")
 		"match_in_progress":

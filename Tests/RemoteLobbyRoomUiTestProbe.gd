@@ -51,6 +51,37 @@ func _run() -> void:
 	assert(start_button != null)
 	assert(not start_button.disabled)
 
+	# Early reconnect decisions are exposed through the actual room menu,
+	# not just the transport. Ranked rooms never offer a bot decision.
+	remote.lobby_round_started = true
+	for phone_layout in [false, true]:
+		scene.mobile_table_layout = phone_layout
+		for locale in ["en", "uk", "ru"]:
+			TranslationServer.set_locale(locale)
+			var cancel_text := tr("REMOTE_EARLY_VOTE_CANCEL") % [1, 3]
+			var bot_text := tr("REMOTE_EARLY_VOTE_BOT") % [2, 3]
+			remote.early_reconnect_decision = {"available": true, "required_votes": 3, "cancel_votes": 1, "bot_votes": 2, "allows_bot": true}
+			scene._show_remote_enet_lobby()
+			await process_frame
+			var cancel_button := _find_button(scene.menu_content, cancel_text)
+			var bot_button := _find_button(scene.menu_content, bot_text)
+			assert(cancel_button != null and not cancel_button.disabled)
+			assert(bot_button != null and not bot_button.disabled)
+			assert(cancel_button.pressed.get_connections().size() == 1)
+			assert(bot_button.pressed.get_connections().size() == 1)
+			remote.early_reconnect_decision["allows_bot"] = false
+			scene._show_remote_enet_lobby()
+			await process_frame
+			assert(_find_button(scene.menu_content, cancel_text) != null)
+			assert(_find_button(scene.menu_content, bot_text) == null)
+			remote.early_reconnect_decision.clear()
+			scene._show_remote_enet_lobby()
+			await process_frame
+			assert(_find_button(scene.menu_content, cancel_text) == null)
+			assert(_find_button(scene.menu_content, bot_text) == null)
+	remote.lobby_round_started = false
+	print("REMOTE_EARLY_VOTE_ROOM_UI_PASS")
+
 	# Landscape phones show three compact cards per row, so six rooms remain
 	# visible as a useful 3x2 block rather than four oversized cards.
 	scene._clear_children(scene.menu_content)

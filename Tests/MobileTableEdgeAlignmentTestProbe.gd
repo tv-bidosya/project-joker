@@ -48,14 +48,18 @@ func _run() -> void:
 				scene.game.players[player_index].hand.append(scene._create_card(Card.Suit.CLUBS, Card.Rank.SEVEN, false))
 		scene._refresh_bot_card_backs()
 		await process_frame
-		_check_card_gaps(scene, count)
+		if not _check_card_gaps(scene, count):
+			quit(1)
+			return
 		for viewer_index in 4:
 			var players := {}
 			for player_index in 4:
 				players[player_index] = {"cards_in_hand": count}
 			scene._refresh_network_main_card_backs(players, viewer_index)
 			await process_frame
-			_check_card_gaps(scene, count)
+			if not _check_card_gaps(scene, count):
+				quit(1)
+				return
 	print("MOBILE_CARD_BACK_GAPS_PASS")
 	scene.queue_free()
 	await process_frame
@@ -63,7 +67,7 @@ func _run() -> void:
 	quit()
 
 
-func _check_card_gaps(scene: Variant, count: int) -> void:
+func _check_card_gaps(scene: Variant, count: int) -> bool:
 	for slot in [1, 2, 3]:
 		var holder: Control = scene.bot_card_back_holders[slot - 1]
 		var left_edge := INF
@@ -74,7 +78,12 @@ func _check_card_gaps(scene: Variant, count: int) -> void:
 				visible_count += 1
 				left_edge = minf(left_edge, card_back.get_global_rect().position.x)
 				right_edge = maxf(right_edge, card_back.get_global_rect().end.x)
-		assert(visible_count == count)
+		if visible_count != count:
+			push_error("Slot %d shows %d card backs instead of %d" % [slot, visible_count, count])
+			return false
 		var panel_rect: Rect2 = scene.player_panels[slot].get_global_rect()
 		var gap := panel_rect.position.x - right_edge if slot == 3 else left_edge - panel_rect.end.x
-		assert(is_equal_approx(gap, 8.0), "Slot %d with %d cards must retain the same eight-pixel gap, got %s" % [slot, count, gap])
+		if not is_equal_approx(gap, 8.0):
+			push_error("Slot %d with %d cards must retain the same eight-pixel gap, got %s" % [slot, count, gap])
+			return false
+	return true

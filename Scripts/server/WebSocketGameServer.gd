@@ -11,10 +11,13 @@ const DEFAULT_PORT := 8765
 const MAX_PACKET_BYTES := 65536
 const MAX_CLIENTS := 256
 const MAX_ROOMS := 100
-const TOTAL_ROUND_COUNT := 32
+const Schedule = preload("res://Scripts/core/FourPlayerSchedule.gd")
+const TOTAL_ROUND_COUNT := Schedule.CLASSIC_TOTAL
 const NEXT_ROUND_DELAY_MSEC := 8000
 const BOT_ACTION_DELAY_MSEC := 650
 const CASUAL_RECONNECT_GRACE_SECONDS := 5 * 60
+const EARLY_DECISION_WAIT_SECONDS := 5 * 60
+const EARLY_CASUAL_VOTE_WINDOW_SECONDS := 45
 const RANKED_RECONNECT_GRACE_SECONDS := 3 * 24 * 60 * 60
 const SERVER_RESTART_RECONNECT_GRACE_MSEC := 5 * 60 * 1000
 const FIRST_TURN_ROLL_REVEAL_MSEC := 2400
@@ -48,6 +51,9 @@ var _room_id_by_peer: Dictionary = {}
 var _room_id_by_session_token: Dictionary = {}
 var _room_id_by_account_id: Dictionary = {}
 var _known_peer_ids: Dictionary = {}
+var _turbo_capable_peers: Dictionary = {}
+var _extended_capable_peers: Dictionary = {}
+var _early_decision_capable_peers: Dictionary = {}
 var _account_id_by_peer: Dictionary = {}
 var _account_recovery_attempts_by_peer: Dictionary = {}
 var _account_challenge_by_peer: Dictionary = {}
@@ -106,6 +112,9 @@ func stop() -> void:
 	_room_id_by_session_token.clear()
 	_room_id_by_account_id.clear()
 	_known_peer_ids.clear()
+	_turbo_capable_peers.clear()
+	_extended_capable_peers.clear()
+	_early_decision_capable_peers.clear()
 	_account_id_by_peer.clear()
 	_account_recovery_attempts_by_peer.clear()
 	_account_challenge_by_peer.clear()
@@ -226,6 +235,8 @@ func _handle_message(sender_peer_id: int, message: Dictionary) -> void:
 			_handle_return_to_lobby(sender_peer_id)
 		"match_command":
 			_handle_match_command(sender_peer_id, message)
+		"early_reconnect_vote":
+			_handle_early_reconnect_vote(sender_peer_id, message)
 		"resync_request":
 			_handle_resync_request(sender_peer_id)
 		_:
@@ -367,6 +378,12 @@ func _handle_directory_request(sender_peer_id: int, message: Dictionary) -> void
 	if not _account_id_by_peer.has(sender_peer_id):
 		_send(sender_peer_id, {"type": "account_rejected", "reason": "account_required"})
 		return
+	if bool(message.get("supports_four_turbo", false)):
+		_turbo_capable_peers[sender_peer_id] = true
+	if bool(message.get("supports_four_extended", false)):
+		_extended_capable_peers[sender_peer_id] = true
+	if bool(message.get("supports_early_reconnect_vote", false)):
+		_early_decision_capable_peers[sender_peer_id] = true
 	_send_directory_state(sender_peer_id)
 
 
@@ -376,16 +393,21 @@ func _handle_create_lobby(sender_peer_id: int, message: Dictionary) -> void:
 	if _rooms.size() >= MAX_ROOMS:
 		_reject_room_action(sender_peer_id, "room_limit_reached")
 		return
-	_leave_current_room(sender_peer_id, false)
+	var match_mode := _sanitize_match_mode(str(message.get("match_mode", MATCH_MODE_CLASSIC)))
+	var capability_error := _mode_capability_error(match_mode, sender_peer_id)
+	if not capability_error.is_empty():
+		_reject_room_action(sender_peer_id, capability_error)
+		return
 	var room_name := _sanitize_room_name(str(message.get("room_name", "")))
 	if room_name.is_empty():
 		room_name = "Стол %d" % _next_room_id
 	var is_private := bool(message.get("is_private", false))
-	var game_type := _sanitize_game_type(str(message.get("game_type", GAME_TYPE_CASUAL)))
+	var game_type := GAME_TYPE_CASUAL if Schedule.is_casual_only(match_mode) else _sanitize_game_type(str(message.get("game_type", GAME_TYPE_CASUAL)))
 	var password_hash := _sanitize_password_hash(str(message.get("password_hash", "")))
 	if is_private and password_hash.is_empty():
 		_reject_room_action(sender_peer_id, "password_required")
 		return
+	_leave_current_room(sender_peer_id, false)
 	var display_name := _get_authenticated_display_name(sender_peer_id)
 	var room_id := _next_room_id
 	_next_room_id += 1
@@ -397,7 +419,7 @@ func _handle_create_lobby(sender_peer_id: int, message: Dictionary) -> void:
 		"is_private": is_private,
 		"password_hash": password_hash,
 		"owner_player_index": 0,
-		"match_mode": _sanitize_match_mode(str(message.get("match_mode", MATCH_MODE_CLASSIC))),
+		"match_mode": match_mode,
 		"game_type": game_type,
 		"fill_empty_seats_with_bots": bool(message.get("fill_empty_seats_with_bots", false)) if game_type == GAME_TYPE_CASUAL else false,
 		"bot_difficulty": clampi(int(message.get("bot_difficulty", 1)), 0, 2),
@@ -452,6 +474,10 @@ func _handle_join_lobby(sender_peer_id: int, message: Dictionary) -> void:
 		_reject_room_action(sender_peer_id, "room_not_found")
 		return
 	var room: Dictionary = _rooms[room_id]
+	var capability_error := _mode_capability_error(str(room.get("match_mode", MATCH_MODE_CLASSIC)), sender_peer_id)
+	if not capability_error.is_empty():
+		_reject_room_action(sender_peer_id, capability_error)
+		return
 	var token_is_valid := (
 		not session_token.is_empty()
 		and int(_room_id_by_session_token.get(session_token, 0)) == room_id
@@ -520,6 +546,7 @@ func _join_peer_to_room(sender_peer_id: int, room: Dictionary, display_name: Str
 		return false
 	peer_by_player[player_index] = sender_peer_id
 	player_by_peer[sender_peer_id] = player_index
+	room["early_reconnect_votes"] = {}
 	if bool(room.get("round_started", false)):
 		(room.get("reconnecting_since_msec", {}) as Dictionary).erase(player_index)
 		(room.get("reconnect_deadline_unix_by_player", {}) as Dictionary).erase(player_index)
@@ -589,8 +616,15 @@ func _handle_update_room_settings(sender_peer_id: int, message: Dictionary) -> v
 	if player_index != int(room.get("owner_player_index", -1)):
 		_reject_room_action(sender_peer_id, "host_only")
 		return
-	room["match_mode"] = _sanitize_match_mode(str(message.get("match_mode", room.get("match_mode", MATCH_MODE_CLASSIC))))
-	room["game_type"] = _sanitize_game_type(str(message.get("game_type", room.get("game_type", GAME_TYPE_CASUAL))))
+	var old_mode := str(room.get("match_mode", MATCH_MODE_CLASSIC))
+	var requested_mode := _sanitize_match_mode(str(message.get("match_mode", old_mode)))
+	# Alternate schedules are chosen when the room is created, so an existing room cannot
+	# turn into a format unsupported by players already seated in it.
+	if old_mode != requested_mode and (Schedule.is_casual_only(old_mode) or Schedule.is_casual_only(requested_mode)):
+		_reject_room_action(sender_peer_id, "extended_fixed_at_creation" if old_mode == Schedule.EXTENDED or requested_mode == Schedule.EXTENDED else "turbo_fixed_at_creation")
+		return
+	room["match_mode"] = requested_mode
+	room["game_type"] = GAME_TYPE_CASUAL if Schedule.is_casual_only(requested_mode) else _sanitize_game_type(str(message.get("game_type", room.get("game_type", GAME_TYPE_CASUAL))))
 	room["fill_empty_seats_with_bots"] = bool(message.get("fill_empty_seats_with_bots", room.get("fill_empty_seats_with_bots", false))) if str(room["game_type"]) == GAME_TYPE_CASUAL else false
 	room["bot_difficulty"] = clampi(int(message.get("bot_difficulty", room.get("bot_difficulty", 1))), 0, 2)
 	(room.get("confirmed_players", {}) as Dictionary).clear()
@@ -719,6 +753,8 @@ func _handle_match_command(sender_peer_id: int, message: Dictionary) -> void:
 		"revision": match_host.revision
 	})
 	if bool(result.get("accepted", false)):
+		if match_host.game.round_number == 1 and command.type in [MatchCommand.Type.BID, MatchCommand.Type.PLAY_CARD, MatchCommand.Type.JOKER_CONDITION]:
+			(room.get("early_acted_players", {}) as Dictionary)[player_index] = true
 		_broadcast_player_snapshots(room)
 		if match_host.game.current_round != null and match_host.game.current_round.state == Round.State.FINISHED:
 			room["next_round_at_msec"] = Time.get_ticks_msec() + NEXT_ROUND_DELAY_MSEC
@@ -726,6 +762,11 @@ func _handle_match_command(sender_peer_id: int, message: Dictionary) -> void:
 
 func _begin_first_turn_roll(room: Dictionary) -> void:
 	room["round_started"] = true
+	room["early_acted_players"] = {}
+	room["early_decisions_enabled"] = true
+	room["early_reconnect_votes"] = {}
+	room["early_decision_state_key"] = ""
+	room["early_reconnect_cancelled"] = false
 	if str(room.get("match_id", "")).is_empty():
 		room["match_id"] = "%d-%d-%s" % [int(Time.get_unix_time_from_system()), int(room.get("room_id", 0)), Crypto.new().generate_random_bytes(6).hex_encode()]
 	_reset_first_turn_roll_state(room)
@@ -761,6 +802,8 @@ func _record_first_turn_roll(room: Dictionary, player_index: int, broadcast_upda
 	):
 		return false
 	submitted[player_index] = true
+	if broadcast_update:
+		(room.get("early_acted_players", {}) as Dictionary)[player_index] = true
 	values[player_index] = randi_range(1, 6)
 	if _all_first_turn_roll_contenders_submitted(room):
 		_reveal_first_turn_roll(room)
@@ -844,7 +887,7 @@ func _start_first_round(room: Dictionary) -> void:
 	var match_host: LocalMatchHost = room.get("match_host")
 	if match_host == null or match_host.game.round_number > 0 or int(room.get("first_turn_roll_phase", FirstTurnRollPhase.INACTIVE)) != FirstTurnRollPhase.COMPLETE:
 		return
-	var plan := _get_scheduled_round_plan(1)
+	var plan := _get_scheduled_round_plan(1, str(room.get("match_mode", MATCH_MODE_CLASSIC)))
 	if match_host == null or not match_host.game.start_round(
 		int(plan.get("cards_per_player", 1)),
 		int(plan.get("round_type", Round.RoundType.NORMAL)),
@@ -869,7 +912,7 @@ func _start_next_round(room: Dictionary) -> bool:
 	if match_host == null or match_host.game.current_round == null or match_host.game.current_round.state != Round.State.FINISHED:
 		return false
 	var next_round_number := match_host.game.round_number + 1
-	var plan := _get_scheduled_round_plan(next_round_number)
+	var plan := _get_scheduled_round_plan(next_round_number, str(room.get("match_mode", MATCH_MODE_CLASSIC)))
 	if plan.is_empty():
 		room["next_round_at_msec"] = 0
 		_broadcast_directory_state()
@@ -905,6 +948,7 @@ func _process_rooms() -> void:
 			rooms_to_remove.append(room_id)
 			continue
 		_process_reconnect_timeouts(room, now)
+		_refresh_early_reconnect_decision(room)
 		_process_first_turn_roll(room, now)
 		_process_room_bot(room, now)
 		var next_round_at := int(room.get("next_round_at_msec", 0))
@@ -929,7 +973,9 @@ func _process_reconnect_timeouts(room: Dictionary, now_msec: int) -> void:
 			deadline_unix = now_unix + _get_reconnect_grace_seconds(room)
 			deadlines[player_index] = deadline_unix
 		if now_unix >= deadline_unix:
-			expired.append(player_index)
+			var within_choice_window := str(room.get("game_type", GAME_TYPE_CASUAL)) == GAME_TYPE_CASUAL and now_unix < deadline_unix + EARLY_CASUAL_VOTE_WINDOW_SECONDS
+			if not within_choice_window or bool(room.get("early_bot_vote_resolved", false)) or _get_early_reconnect_decision(room, now_unix).is_empty():
+				expired.append(player_index)
 	for player_index in expired:
 		reconnecting.erase(player_index)
 		deadlines.erase(player_index)
@@ -947,9 +993,95 @@ func _process_reconnect_timeouts(room: Dictionary, now_msec: int) -> void:
 			_record_first_turn_roll(room, player_index, false)
 	if not expired.is_empty():
 		room["last_active_msec"] = now_msec
+		room["early_reconnect_votes"] = {}
+		room["early_bot_vote_resolved"] = false
 		_broadcast_room_state(room)
 		_broadcast_player_snapshots(room)
 		_broadcast_directory_state()
+
+## No action came from the absent seat and the first deal has not finished.
+## Re-check all constraints per vote; a stale or legacy client cannot decide a result.
+func _get_early_reconnect_decision(room: Dictionary, now_unix: int = -1) -> Dictionary:
+	if not bool(room.get("round_started", false)) or not bool(room.get("early_decisions_enabled", false)):
+		return {}
+	if now_unix < 0:
+		now_unix = int(Time.get_unix_time_from_system())
+	var host: LocalMatchHost = room.get("match_host")
+	if host == null or host.game.round_number > 1 or not host.completed_round_history.is_empty():
+		return {}
+	if host.game.current_round != null and host.game.current_round.state == Round.State.FINISHED and host.game.round_number > 0:
+		return {}
+	var absent: Dictionary = room.get("reconnecting_since_msec", {})
+	if absent.size() != 1:
+		return {}
+	var missing: int = int(absent.keys()[0])
+	if (room.get("early_acted_players", {}) as Dictionary).has(missing):
+		return {}
+	var peer_by_player: Dictionary = room.get("peer_by_player", {})
+	if peer_by_player.size() < 2:
+		return {}
+	for peer_id in peer_by_player.values():
+		if not _early_decision_capable_peers.has(int(peer_id)):
+			return {}
+	var ranked := str(room.get("game_type", GAME_TYPE_CASUAL)) == GAME_TYPE_RANKED
+	var deadline: int = int((room.get("reconnect_deadline_unix_by_player", {}) as Dictionary).get(missing, 0))
+	var available_at := deadline - _get_reconnect_grace_seconds(room) + EARLY_DECISION_WAIT_SECONDS
+	var choice_deadline := deadline if ranked else deadline + EARLY_CASUAL_VOTE_WINDOW_SECONDS
+	if deadline <= 0 or now_unix < available_at or now_unix >= choice_deadline:
+		return {}
+	var votes: Dictionary = room.get("early_reconnect_votes", {})
+	var cancel_count := 0
+	var bot_count := 0
+	for seat in peer_by_player.keys():
+		if votes.get(seat, "") == "cancel":
+			cancel_count += 1
+		elif votes.get(seat, "") == "bot":
+			bot_count += 1
+	return {
+		"available": true, "allows_bot": not ranked, "missing_player_index": missing,
+		"required_votes": peer_by_player.size(), "cancel_votes": cancel_count, "bot_votes": bot_count,
+		"vote_deadline_unix": choice_deadline,
+		"decision_id": "%s:%d:%d" % [str(room.get("match_id", "")), missing, deadline]
+	}
+
+
+func _refresh_early_reconnect_decision(room: Dictionary) -> void:
+	var decision := _get_early_reconnect_decision(room)
+	var key := "" if decision.is_empty() else str(decision)
+	if key != str(room.get("early_decision_state_key", "")):
+		room["early_decision_state_key"] = key
+		if decision.is_empty():
+			room["early_reconnect_votes"] = {}
+		_broadcast_room_state(room)
+
+
+func _handle_early_reconnect_vote(sender_peer_id: int, message: Dictionary) -> void:
+	var room := _get_room_for_peer(sender_peer_id)
+	var decision := _get_early_reconnect_decision(room)
+	var vote := str(message.get("vote", ""))
+	if decision.is_empty() or str(decision.get("decision_id", "")) != str(message.get("decision_id", "")):
+		_reject_room_action(sender_peer_id, "early_reconnect_unavailable")
+		return
+	if vote != "cancel" and (vote != "bot" or not bool(decision["allows_bot"])):
+		_reject_room_action(sender_peer_id, "early_reconnect_unavailable")
+		return
+	var seat := int((room.get("player_by_peer", {}) as Dictionary).get(sender_peer_id, -1))
+	if seat < 0:
+		return
+	var votes: Dictionary = room.get("early_reconnect_votes", {})
+	votes[seat] = vote
+	room["early_reconnect_votes"] = votes
+	var updated := _get_early_reconnect_decision(room)
+	if updated.is_empty():
+		return
+	if int(updated["cancel_votes"]) == int(updated["required_votes"]):
+		_reset_room_for_rematch(room, true)
+	elif vote == "bot" and int(updated["bot_votes"]) == int(updated["required_votes"]):
+		room["early_bot_vote_resolved"] = true
+		_process_reconnect_timeouts(room, Time.get_ticks_msec())
+	else:
+		_refresh_early_reconnect_decision(room)
+
 
 func _process_room_bot(room: Dictionary, now_msec: int) -> void:
 	if not bool(room.get("round_started", false)):
@@ -1010,6 +1142,7 @@ func _leave_current_room(sender_peer_id: int, notify_client: bool) -> void:
 	var player_index := int(player_by_peer.get(sender_peer_id, -1))
 	player_by_peer.erase(sender_peer_id)
 	_room_id_by_peer.erase(sender_peer_id)
+	room["early_reconnect_votes"] = {}
 	if player_index >= 0:
 		(room.get("peer_by_player", {}) as Dictionary).erase(player_index)
 		if not bool(room.get("round_started", false)):
@@ -1054,14 +1187,15 @@ func _is_match_finished(room: Dictionary) -> bool:
 	var match_host: LocalMatchHost = room.get("match_host")
 	return (
 		match_host != null
-		and match_host.game.round_number >= TOTAL_ROUND_COUNT
+		and match_host.game.round_number >= _room_round_count(room)
 		and match_host.game.current_round != null
 		and match_host.game.current_round.state == Round.State.FINISHED
 	)
 
 
-func _reset_room_for_rematch(room: Dictionary) -> void:
-	_record_completed_match_if_needed(room)
+func _reset_room_for_rematch(room: Dictionary, cancelled_early: bool = false) -> void:
+	if not cancelled_early:
+		_record_completed_match_if_needed(room)
 	var old_match_host: LocalMatchHost = room.get("match_host")
 	var player_names: Array[String] = []
 	for player_index in PLAYER_COUNT:
@@ -1092,6 +1226,12 @@ func _reset_room_for_rematch(room: Dictionary) -> void:
 	(room.get("reconnect_deadline_unix_by_player", {}) as Dictionary).clear()
 	room["match_host"] = MatchHost.new(Game.new(player_names))
 	room["round_started"] = false
+	room["early_reconnect_cancelled"] = cancelled_early
+	room["early_reconnect_votes"] = {}
+	room["early_bot_vote_resolved"] = false
+	room["early_decision_state_key"] = ""
+	if cancelled_early:
+		_assign_room_owner(room)
 	room["match_id"] = ""
 	room["completion_recorded"] = false
 	room["next_round_at_msec"] = 0
@@ -1100,7 +1240,7 @@ func _reset_room_for_rematch(room: Dictionary) -> void:
 	_reset_first_turn_roll_state(room)
 	_broadcast_room_state(room)
 	_broadcast_directory_state()
-	_set_status("Комната %d вернулась в лобби для реванша." % int(room.get("room_id", 0)))
+	_set_status(("Ранняя партия в комнате %d отменена." if cancelled_early else "Комната %d вернулась в лобби для реванша.") % int(room.get("room_id", 0)))
 
 func _remove_room(room_id: int) -> void:
 	if not _rooms.has(room_id):
@@ -1165,6 +1305,8 @@ func _serialize_persistent_room(room: Dictionary) -> Dictionary:
 		"created_unix": int(room.get("created_unix", Time.get_unix_time_from_system())),
 		"match_id": str(room.get("match_id", "")),
 		"completion_recorded": bool(room.get("completion_recorded", false)),
+		"early_decisions_enabled": bool(room.get("early_decisions_enabled", false)),
+		"early_acted_players": (room.get("early_acted_players", {}) as Dictionary).duplicate(),
 		"abandoned_at_round_by_player": (room.get("abandoned_at_round_by_player", {}) as Dictionary).duplicate(),
 		"forfeited_players": (room.get("forfeited_players", {}) as Dictionary).duplicate(),
 		"reconnect_deadline_unix_by_player": (room.get("reconnect_deadline_unix_by_player", {}) as Dictionary).duplicate(),
@@ -1200,7 +1342,8 @@ func _restore_persistent_rooms() -> void:
 		var player_by_account := {}
 		var reconnecting := {}
 		var reconnect_deadlines := _dictionary_with_integer_keys(room_data.get("reconnect_deadline_unix_by_player", {}))
-		var game_type := _sanitize_game_type(str(room_data.get("game_type", GAME_TYPE_CASUAL)))
+		var match_mode := _sanitize_match_mode(str(room_data.get("match_mode", MATCH_MODE_CLASSIC)))
+		var game_type := GAME_TYPE_CASUAL if Schedule.is_casual_only(match_mode) else _sanitize_game_type(str(room_data.get("game_type", GAME_TYPE_CASUAL)))
 		var restored_abandoned := _dictionary_with_integer_keys(room_data.get("abandoned_at_round_by_player", {}))
 		var restored_forfeited := _dictionary_with_integer_keys(room_data.get("forfeited_players", {}))
 		var restored_temporary_bots := {}
@@ -1243,7 +1386,7 @@ func _restore_persistent_rooms() -> void:
 			"is_private": bool(room_data.get("is_private", false)),
 			"password_hash": _sanitize_password_hash(str(room_data.get("password_hash", ""))),
 			"owner_player_index": clampi(int(room_data.get("owner_player_index", 0)), 0, PLAYER_COUNT - 1),
-			"match_mode": _sanitize_match_mode(str(room_data.get("match_mode", MATCH_MODE_CLASSIC))),
+			"match_mode": match_mode,
 			"game_type": game_type,
 			"fill_empty_seats_with_bots": bool(room_data.get("fill_empty_seats_with_bots", false)) if game_type == GAME_TYPE_CASUAL else false,
 			"bot_difficulty": clampi(int(room_data.get("bot_difficulty", 1)), 0, 2),
@@ -1259,7 +1402,7 @@ func _restore_persistent_rooms() -> void:
 			"last_active_msec": now_msec,
 			"match_host": match_host,
 			"round_started": true,
-			"next_round_at_msec": now_msec + NEXT_ROUND_DELAY_MSEC if match_host.game.current_round.state == Round.State.FINISHED and not _is_restored_host_finished(match_host) else 0,
+			"next_round_at_msec": now_msec + NEXT_ROUND_DELAY_MSEC if match_host.game.current_round.state == Round.State.FINISHED and not _is_restored_host_finished(match_host, match_mode) else 0,
 			"first_round_at_msec": now_msec + FIRST_ROUND_AUTO_START_MSEC if phase == FirstTurnRollPhase.COMPLETE and match_host.game.round_number == 0 else 0,
 			"first_turn_roll_phase": phase,
 			"first_turn_roll_round": maxi(0, int(room_data.get("first_turn_roll_round", 0))),
@@ -1276,7 +1419,9 @@ func _restore_persistent_rooms() -> void:
 			"account_id_by_player": account_by_player,
 			"player_by_account_id": player_by_account,
 			"match_id": str(room_data.get("match_id", "")),
-			"completion_recorded": bool(room_data.get("completion_recorded", false))
+			"completion_recorded": bool(room_data.get("completion_recorded", false)),
+			"early_decisions_enabled": bool(room_data.get("early_decisions_enabled", false)),
+			"early_acted_players": _dictionary_with_integer_keys(room_data.get("early_acted_players", {}))
 		}
 		for bot_index_variant in bot_players.keys():
 			(room.get("confirmed_players", {}) as Dictionary)[int(bot_index_variant)] = true
@@ -1286,8 +1431,8 @@ func _restore_persistent_rooms() -> void:
 		_set_status("Восстановлено сетевых матчей: %d." % _rooms.size())
 
 
-func _is_restored_host_finished(match_host: LocalMatchHost) -> bool:
-	return match_host.game.round_number >= TOTAL_ROUND_COUNT and match_host.game.current_round.state == Round.State.FINISHED
+func _is_restored_host_finished(match_host: LocalMatchHost, mode: String) -> bool:
+	return match_host.game.round_number >= Schedule.round_count(mode) and match_host.game.current_round.state == Round.State.FINISHED
 
 
 func _record_completed_match_if_needed(room: Dictionary) -> void:
@@ -1323,7 +1468,7 @@ func _record_completed_match_if_needed(room: Dictionary) -> void:
 		var raw_xp := MATCH_BASE_XP + (MATCH_WIN_XP if is_winner else 0) + exact_tricks
 		var abandoned := abandoned_rounds.has(player_index)
 		var forfeited := forfeited_players.has(player_index)
-		var abandoned_after_half := int(abandoned_rounds.get(player_index, 0)) >= TOTAL_ROUND_COUNT / 2
+		var abandoned_after_half := int(abandoned_rounds.get(player_index, 0)) * 2 >= _room_round_count(room)
 		var xp_multiplier := _get_match_xp_multiplier(game_type, forfeited, abandoned, abandoned_after_half, match_started_with_bots)
 		var xp_awarded := roundi(float(raw_xp) * xp_multiplier)
 		var account_id := str(account_by_player.get(player_index, ""))
@@ -1500,7 +1645,9 @@ func _create_room_state_message(room: Dictionary) -> Dictionary:
 		"game_type": str(room.get("game_type", GAME_TYPE_CASUAL)),
 		"fill_empty_seats_with_bots": bool(room.get("fill_empty_seats_with_bots", false)),
 		"bot_difficulty": int(room.get("bot_difficulty", 1)),
-		"lobby_seats": _create_lobby_seats(room)
+		"lobby_seats": _create_lobby_seats(room),
+		"early_reconnect_decision": _get_early_reconnect_decision(room),
+		"early_reconnect_cancelled": bool(room.get("early_reconnect_cancelled", false))
 	}
 
 
@@ -1526,6 +1673,7 @@ func _send_player_snapshot(room: Dictionary, player_index: int) -> void:
 		return
 	var snapshot := match_host.create_player_snapshot(player_index)
 	snapshot["match_mode"] = str(room.get("match_mode", MATCH_MODE_CLASSIC))
+	snapshot["total_round_count"] = _room_round_count(room)
 	snapshot["game_type"] = str(room.get("game_type", GAME_TYPE_CASUAL))
 	snapshot["team_by_player"] = [0, 1, 0, 1] if str(room.get("match_mode", MATCH_MODE_CLASSIC)) == MATCH_MODE_TEAMS_2V2 else []
 	snapshot["team_names"] = ["Команда 1", "Команда 2"]
@@ -1544,7 +1692,9 @@ func _send_directory_state(target_peer_id: int) -> void:
 	_send(target_peer_id, {
 		"type": "directory_state",
 		"protocol_version": PROTOCOL_VERSION,
-		"lobbies": _create_room_summaries(),
+		"supports_four_turbo": true,
+		"supports_four_extended": true,
+		"lobbies": _create_room_summaries(_turbo_capable_peers.has(target_peer_id), _extended_capable_peers.has(target_peer_id)),
 		"current_room_id": int(_room_id_by_peer.get(target_peer_id, 0))
 	})
 
@@ -1556,12 +1706,15 @@ func _broadcast_directory_state() -> void:
 			_send_directory_state(peer_id)
 
 
-func _create_room_summaries() -> Array[Dictionary]:
+func _create_room_summaries(include_turbo: bool = true, include_extended: bool = true) -> Array[Dictionary]:
 	var summaries: Array[Dictionary] = []
 	var room_ids: Array = _rooms.keys()
 	room_ids.sort()
 	for room_id_variant in room_ids:
 		var room: Dictionary = _rooms[int(room_id_variant)]
+		var mode := str(room.get("match_mode", MATCH_MODE_CLASSIC))
+		if (not include_turbo and mode == Schedule.TURBO) or (not include_extended and mode == Schedule.EXTENDED):
+			continue
 		var match_host: LocalMatchHost = room.get("match_host")
 		var player_by_peer: Dictionary = room.get("player_by_peer", {})
 		var token_by_player: Dictionary = room.get("session_token_by_player", {})
@@ -1570,7 +1723,7 @@ func _create_room_summaries() -> Array[Dictionary]:
 			owner_name = match_host.game.players[int(room.get("owner_player_index", 0))].display_name
 		var state := "waiting"
 		if bool(room.get("round_started", false)):
-			state = "finished" if match_host.game.round_number >= TOTAL_ROUND_COUNT and match_host.game.current_round.state == Round.State.FINISHED else "playing"
+			state = "finished" if match_host.game.round_number >= _room_round_count(room) and match_host.game.current_round.state == Round.State.FINISHED else "playing"
 		summaries.append({
 			"room_id": int(room.get("room_id", 0)),
 			"room_name": str(room.get("room_name", "")),
@@ -1604,6 +1757,8 @@ func _create_lobby_seats(room: Dictionary) -> Array[Dictionary]:
 	for player_index in PLAYER_COUNT:
 		var is_bot := bot_players.has(player_index) or (show_bot_placeholders and not token_by_player.has(player_index))
 		var display_name := match_host.game.players[player_index].display_name
+		var account_id := str(account_by_player.get(player_index, ""))
+		var profile: Dictionary = _account_store.get_public_account(account_id) if _account_store != null and not account_id.is_empty() else {}
 		if is_bot and not bot_players.has(player_index):
 			display_name = BOT_NAMES[mini(bot_number, BOT_NAMES.size() - 1)]
 		if is_bot:
@@ -1611,7 +1766,8 @@ func _create_lobby_seats(room: Dictionary) -> Array[Dictionary]:
 		seats.append({
 			"player_index": player_index,
 			"display_name": display_name,
-			"account_id": str(account_by_player.get(player_index, "")),
+			"account_id": account_id,
+			"avatar_index": int(profile.get("avatar_index", 0)),
 			"connected": peer_by_player.has(player_index),
 			"confirmed": ready_players.has(player_index) or is_bot,
 			"ready": ready_players.has(player_index) or is_bot,
@@ -1672,8 +1828,16 @@ func _assign_room_owner(room: Dictionary) -> void:
 	room["owner_player_index"] = int(human_players[0]) if not human_players.is_empty() else -1
 
 
+func _mode_capability_error(mode: String, peer_id: int) -> String:
+	if mode == Schedule.TURBO and not _turbo_capable_peers.has(peer_id):
+		return "turbo_client_required"
+	if mode == Schedule.EXTENDED and not _extended_capable_peers.has(peer_id):
+		return "extended_client_required"
+	return ""
+
+
 func _sanitize_match_mode(value: String) -> String:
-	return MATCH_MODE_TEAMS_2V2 if value == MATCH_MODE_TEAMS_2V2 else MATCH_MODE_CLASSIC
+	return Schedule.normalize(value)
 
 
 func _sanitize_game_type(value: String) -> String:
@@ -1693,46 +1857,12 @@ func _dictionary_with_integer_keys(source_variant: Variant) -> Dictionary:
 				result[key] = (source_variant as Dictionary)[key_variant]
 	return result
 
-func _get_scheduled_round_plan(round_number: int) -> Dictionary:
-	var round_index := round_number - 1
-	if round_index < 0 or round_index >= TOTAL_ROUND_COUNT:
-		return {}
-	if round_index < 13:
-		return {
-			"cards_per_player": round_index + 1 if round_index < 8 else 9,
-			"round_type": Round.RoundType.NORMAL,
-			"trump": Round.TrumpSuit.RANDOM if round_index < 8 else _get_fixed_trump(round_index - 8),
-			"deal_cards_immediately": true
-		}
-	round_index -= 13
-	if round_index < 5:
-		return {
-			"cards_per_player": 9,
-			"round_type": Round.RoundType.DARK,
-			"trump": _get_fixed_trump(round_index),
-			"deal_cards_immediately": false
-		}
-	round_index -= 5
-	if round_index < 4:
-		return {"cards_per_player": 9, "round_type": Round.RoundType.NO_TRUMP, "trump": Round.TrumpSuit.NONE, "deal_cards_immediately": true}
-	round_index -= 4
-	if round_index < 5:
-		return {"cards_per_player": 9, "round_type": Round.RoundType.GOLDEN, "trump": _get_fixed_trump(round_index), "deal_cards_immediately": true}
-	round_index -= 5
-	return {"cards_per_player": 9, "round_type": Round.RoundType.MISERE, "trump": _get_fixed_trump(round_index), "deal_cards_immediately": true}
+func _room_round_count(room: Dictionary) -> int:
+	return Schedule.round_count(str(room.get("match_mode", MATCH_MODE_CLASSIC)))
 
 
-func _get_fixed_trump(round_index: int) -> Round.TrumpSuit:
-	match round_index:
-		0:
-			return Round.TrumpSuit.CLUBS
-		1:
-			return Round.TrumpSuit.SPADES
-		2:
-			return Round.TrumpSuit.HEARTS
-		3:
-			return Round.TrumpSuit.DIAMONDS
-	return Round.TrumpSuit.NONE
+func _get_scheduled_round_plan(round_number: int, mode: String = MATCH_MODE_CLASSIC) -> Dictionary:
+	return Schedule.round_plan(mode, round_number)
 
 
 func _validate_protocol(target_peer_id: int, message: Dictionary) -> bool:
@@ -1793,6 +1923,9 @@ func _create_session_token() -> String:
 
 func _on_peer_disconnected(peer_id: int) -> void:
 	_known_peer_ids.erase(peer_id)
+	_turbo_capable_peers.erase(peer_id)
+	_extended_capable_peers.erase(peer_id)
+	_early_decision_capable_peers.erase(peer_id)
 	_account_id_by_peer.erase(peer_id)
 	_account_recovery_attempts_by_peer.erase(peer_id)
 	_account_challenge_by_peer.erase(peer_id)
