@@ -16,6 +16,7 @@ signal room_left
 const DEFAULT_HOST := "130.61.155.173"
 const DEFAULT_PORT := 8765
 const Schedule = preload("res://Scripts/core/FourPlayerSchedule.gd")
+const TrioSchedule = preload("res://Scripts/core/ThreePlayerSchedule.gd")
 const PROTOCOL_VERSION := 7
 const PLAYER_COUNT := 4
 const REQUEST_RETRY_SECONDS := 1.0
@@ -61,6 +62,8 @@ var current_room_owner_player_index := -1
 var current_room_match_mode := "classic"
 var server_supports_four_turbo := false
 var server_supports_four_extended := false
+var enable_trio_for_testing := OS.has_feature("trio_lan_test")
+var server_supports_trio_rooms := false
 var early_reconnect_decision: Dictionary = {}
 var early_match_cancelled := false
 var current_room_game_type := "casual"
@@ -138,6 +141,7 @@ func _disconnect_transport() -> void:
 func _reset_directory_state() -> void:
 	directory_ready = false
 	server_supports_four_turbo = false
+	server_supports_trio_rooms = false
 	server_supports_four_extended = false
 	lobbies.clear()
 
@@ -312,7 +316,7 @@ func is_match_finished() -> bool:
 		return false
 	var completed_rounds: Variant = client_snapshot.get("completed_rounds", [])
 	var round_data: Dictionary = client_snapshot.get("round", {})
-	return completed_rounds is Array and (completed_rounds as Array).size() >= Schedule.round_count(str(client_snapshot.get("match_mode", current_room_match_mode))) and int(round_data.get("state", Round.State.SETUP)) == Round.State.FINISHED
+	return completed_rounds is Array and (completed_rounds as Array).size() >= _mode_round_count(str(client_snapshot.get("match_mode", current_room_match_mode))) and int(round_data.get("state", Round.State.SETUP)) == Round.State.FINISHED
 
 
 func return_finished_match_to_lobby() -> bool:
@@ -328,7 +332,7 @@ func _has_started_round() -> bool:
 func request_lobby_list() -> bool:
 	if peer == null or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED or not account_authenticated:
 		return false
-	return _send_message({"type": "directory_request", "protocol_version": PROTOCOL_VERSION, "supports_four_turbo": true, "supports_four_extended": true, "supports_early_reconnect_vote": true}, 1)
+	return _send_message({"type": "directory_request", "protocol_version": PROTOCOL_VERSION, "supports_four_turbo": true, "supports_four_extended": true, "supports_early_reconnect_vote": true, "supports_trio_rooms": enable_trio_for_testing}, 1)
 
 
 func recover_account(recovery_account_id: String, recovery_code: String) -> bool:
@@ -386,6 +390,8 @@ func request_room_resync() -> bool:
 func create_lobby(room_name: String, is_private: bool, password: String = "", match_mode: String = "classic", fill_empty_seats_with_bots: bool = false, bot_difficulty: int = 1, game_type: String = "casual") -> bool:
 	if not is_directory_connected() or is_in_room():
 		return false
+	if TrioSchedule.is_trio(match_mode) and not server_supports_trio_rooms:
+		return false
 	if (match_mode == Schedule.TURBO and not server_supports_four_turbo) or (match_mode == Schedule.EXTENDED and not server_supports_four_extended):
 		_set_status(tr("REMOTE_EXTENDED_CLIENT_REQUIRED") if match_mode == Schedule.EXTENDED else tr("REMOTE_TURBO_CLIENT_REQUIRED"))
 		return false
@@ -401,9 +407,9 @@ func create_lobby(room_name: String, is_private: bool, password: String = "", ma
 		"is_private": is_private,
 		"password_hash": password_hash,
 		"display_name": display_name,
-		"match_mode": Schedule.normalize(match_mode),
-		"game_type": "ranked" if game_type == "ranked" and not Schedule.is_casual_only(match_mode) else "casual",
-		"fill_empty_seats_with_bots": fill_empty_seats_with_bots if game_type != "ranked" or Schedule.is_casual_only(match_mode) else false,
+		"match_mode": _normalize_mode(match_mode),
+		"game_type": "ranked" if game_type == "ranked" and not _is_casual_only(match_mode) else "casual",
+		"fill_empty_seats_with_bots": fill_empty_seats_with_bots if game_type != "ranked" or _is_casual_only(match_mode) else false,
 		"bot_difficulty": clampi(bot_difficulty, 0, 2)
 	}, 1)
 	if was_sent:
@@ -461,9 +467,9 @@ func update_room_settings(match_mode: String, fill_empty_seats_with_bots: bool, 
 		return false
 	return _send_message({
 		"type": "update_room_settings",
-		"match_mode": Schedule.normalize(match_mode),
-		"game_type": "ranked" if game_type == "ranked" and not Schedule.is_casual_only(match_mode) else "casual",
-		"fill_empty_seats_with_bots": fill_empty_seats_with_bots if game_type != "ranked" or Schedule.is_casual_only(match_mode) else false,
+		"match_mode": _normalize_mode(match_mode),
+		"game_type": "ranked" if game_type == "ranked" and not _is_casual_only(match_mode) else "casual",
+		"fill_empty_seats_with_bots": fill_empty_seats_with_bots if game_type != "ranked" or _is_casual_only(match_mode) else false,
 		"bot_difficulty": clampi(bot_difficulty, 0, 2)
 	}, 1)
 
@@ -488,7 +494,7 @@ func can_start_match() -> bool:
 			human_count += 1
 			if not bool(seat.get("ready", seat.get("confirmed", false))):
 				return false
-	return human_count > 0 and (current_room_fill_empty_seats_with_bots or human_count == PLAYER_COUNT) and (current_room_game_type != "ranked" or human_count == PLAYER_COUNT)
+	return human_count > 0 and (current_room_fill_empty_seats_with_bots or human_count == get_room_player_count()) and (current_room_game_type != "ranked" or human_count == get_room_player_count())
 
 func _process(delta: float) -> void:
 	if peer == null:
@@ -746,6 +752,7 @@ func _handle_directory_state(message: Dictionary) -> void:
 		return
 	server_supports_four_turbo = bool(message.get("supports_four_turbo", false))
 	server_supports_four_extended = bool(message.get("supports_four_extended", false))
+	server_supports_trio_rooms = enable_trio_for_testing and bool(message.get("supports_trio_rooms", false))
 	lobbies.clear()
 	var lobby_data: Variant = message.get("lobbies", [])
 	if lobby_data is Array:
@@ -778,7 +785,7 @@ func _handle_seat_assigned(message: Dictionary) -> void:
 	current_room_is_private = bool(message.get("is_private", false))
 	_store_room_settings(message)
 	client_player_index = int(message.get("player_index", -1))
-	if current_room_id <= 0 or client_player_index < 0 or client_player_index >= PLAYER_COUNT:
+	if current_room_id <= 0 or client_player_index < 0 or client_player_index >= get_room_player_count():
 		_set_status(tr("Сервер прислал некорректное место."))
 		return
 	var new_token := str(message.get("session_token", "")).strip_edges()
@@ -866,6 +873,9 @@ func _handle_player_snapshot(message: Dictionary) -> void:
 	if not (snapshot_data is Dictionary) or client_player_index < 0:
 		_set_status(tr("Получен повреждённый снимок стола."))
 		return
+	if str(snapshot_data.get("match_mode", current_room_match_mode)) != current_room_match_mode or not (snapshot_data.get("players") is Array) or (snapshot_data["players"] as Array).size() != get_room_player_count():
+		_set_status(tr("Получен повреждённый снимок стола."))
+		return
 	client_snapshot = snapshot_data.duplicate(true)
 	client_snapshot_is_safe = NetworkSnapshot.is_player_snapshot_safe(client_snapshot, client_player_index)
 	var private_hand: Variant = client_snapshot.get("private_hand", [])
@@ -922,7 +932,7 @@ func get_available_test_bids() -> Array[int]:
 		if int(bid_variant) >= 0:
 			total_previous_bids += int(bid_variant)
 	for bid in range(cards_per_player + 1):
-		if int(round_data.get("bids_made", 0)) == PLAYER_COUNT - 1 and total_previous_bids + bid == cards_per_player:
+		if int(round_data.get("bids_made", 0)) == get_room_player_count() - 1 and total_previous_bids + bid == cards_per_player:
 			continue
 		available.append(bid)
 	return available
@@ -1118,9 +1128,25 @@ func _store_first_turn_roll_state(data: Variant) -> void:
 		values.append(int(value_variant))
 	first_turn_roll_state["values"] = values
 
+func get_room_player_count() -> int:
+	return TrioSchedule.SEAT_COUNT if TrioSchedule.is_trio(current_room_match_mode) else PLAYER_COUNT
+
+
+func _normalize_mode(mode: String) -> String:
+	return mode if TrioSchedule.is_trio(mode) else Schedule.normalize(mode)
+
+
+func _mode_round_count(mode: String) -> int:
+	return TrioSchedule.round_count(mode) if TrioSchedule.is_trio(mode) else Schedule.round_count(mode)
+
+
+func _is_casual_only(mode: String) -> bool:
+	return TrioSchedule.is_trio(mode) or Schedule.is_casual_only(mode)
+
+
 func _store_room_settings(message: Dictionary) -> void:
 	current_room_owner_player_index = int(message.get("owner_player_index", current_room_owner_player_index))
-	current_room_match_mode = Schedule.normalize(str(message.get("match_mode", current_room_match_mode)))
+	current_room_match_mode = _normalize_mode(str(message.get("match_mode", current_room_match_mode)))
 	current_room_game_type = "ranked" if str(message.get("game_type", current_room_game_type)) == "ranked" else "casual"
 	current_room_fill_empty_seats_with_bots = bool(message.get("fill_empty_seats_with_bots", current_room_fill_empty_seats_with_bots))
 	current_room_bot_difficulty = clampi(int(message.get("bot_difficulty", current_room_bot_difficulty)), 0, 2)
@@ -1140,7 +1166,7 @@ func _get_lobby_status() -> String:
 	for seat in lobby_seats:
 		if bool(seat.get("ready", seat.get("confirmed", false))):
 			ready_count += 1
-	var result := tr("Ты на месте %d. Игроков готово: %d/%d.") % [client_player_index + 1, ready_count, PLAYER_COUNT]
+	var result := tr("Ты на месте %d. Игроков готово: %d/%d.") % [client_player_index + 1, ready_count, get_room_player_count()]
 	if early_match_cancelled:
 		result += " " + tr("REMOTE_EARLY_CANCELLED")
 	elif is_first_turn_roll_active():

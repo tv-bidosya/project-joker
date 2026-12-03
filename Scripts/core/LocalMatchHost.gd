@@ -177,7 +177,17 @@ static func restore_persistence_snapshot(data: Dictionary) -> LocalMatchHost:
 		return null
 	var game_data: Dictionary = game_data_variant
 	var player_states: Array = game_data.get("players", [])
-	if player_states.size() != 4:
+	if not Game.SUPPORTED_PLAYER_COUNTS.has(player_states.size()):
+		return null
+	# Reject a roster/turn mismatch before restoring; older four-seat
+	# version-one saves already carry these counts.
+	var round_data: Variant = game_data.get("round", {})
+	var trick_data: Variant = game_data.get("active_trick", {})
+	if not (round_data is Dictionary) or not (trick_data is Dictionary):
+		return null
+	if int(game_data.get("round_number", 0)) > 0 and int(round_data.get("player_count", 0)) != player_states.size():
+		return null
+	if not trick_data.is_empty() and int(trick_data.get("player_count", 0)) != player_states.size():
 		return null
 	var names: Array[String] = []
 	for player_state_variant in player_states:
@@ -235,7 +245,7 @@ static func _serialize_game_snapshot(snapshot: Dictionary) -> Dictionary:
 
 static func _deserialize_game_snapshot(data: Dictionary) -> Dictionary:
 	var players_data: Array = data.get("players", [])
-	if players_data.size() != 4 or not (data.get("round", {}) is Dictionary):
+	if not Game.SUPPORTED_PLAYER_COUNTS.has(players_data.size()) or not (data.get("round", {}) is Dictionary):
 		return {}
 	var player_states: Array[Dictionary] = []
 	for player_state_variant in players_data:

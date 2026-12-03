@@ -3,6 +3,9 @@ class_name Game
 extends RefCounted
 
 
+const SUPPORTED_PLAYER_COUNTS := [3, 4]
+const DECK_CARD_COUNT := 36
+
 var players: Array[Player] = []
 var deck := Deck.new()
 var current_round := Round.new()
@@ -41,7 +44,12 @@ func start_round(
 	trump: Round.TrumpSuit,
 	deal_cards_immediately := true
 ) -> bool:
-	if players.size() != 4 or cards_per_player <= 0:
+	# Reject impossible hands before mutating the current round. A random trump
+	# consumes one card even in Dark, where hands are dealt after bidding.
+	var trump_cards := 1 if trump == Round.TrumpSuit.RANDOM else 0
+	if not SUPPORTED_PLAYER_COUNTS.has(players.size()) or cards_per_player <= 0:
+		return false
+	if cards_per_player * players.size() + trump_cards > DECK_CARD_COUNT:
 		return false
 
 	round_number += 1
