@@ -16,6 +16,7 @@ signal room_left
 const DEFAULT_HOST := "130.61.155.173"
 const DEFAULT_PORT := 8765
 const Schedule = preload("res://Scripts/core/FourPlayerSchedule.gd")
+const DuelSchedule = preload("res://Scripts/core/TwoPlayerSchedule.gd")
 const TrioSchedule = preload("res://Scripts/core/ThreePlayerSchedule.gd")
 const PROTOCOL_VERSION := 7
 const PLAYER_COUNT := 4
@@ -62,6 +63,8 @@ var current_room_owner_player_index := -1
 var current_room_match_mode := "classic"
 var server_supports_four_turbo := false
 var server_supports_four_extended := false
+var enable_duel_for_testing := OS.has_feature("duel_lan_test")
+var server_supports_duel_rooms := false
 var enable_trio_for_testing := OS.has_feature("trio_lan_test")
 var server_supports_trio_rooms := false
 var early_reconnect_decision: Dictionary = {}
@@ -141,6 +144,7 @@ func _disconnect_transport() -> void:
 func _reset_directory_state() -> void:
 	directory_ready = false
 	server_supports_four_turbo = false
+	server_supports_duel_rooms = false
 	server_supports_trio_rooms = false
 	server_supports_four_extended = false
 	lobbies.clear()
@@ -332,7 +336,7 @@ func _has_started_round() -> bool:
 func request_lobby_list() -> bool:
 	if peer == null or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED or not account_authenticated:
 		return false
-	return _send_message({"type": "directory_request", "protocol_version": PROTOCOL_VERSION, "supports_four_turbo": true, "supports_four_extended": true, "supports_early_reconnect_vote": true, "supports_trio_rooms": enable_trio_for_testing}, 1)
+	return _send_message({"type": "directory_request", "protocol_version": PROTOCOL_VERSION, "supports_four_turbo": true, "supports_four_extended": true, "supports_early_reconnect_vote": true, "supports_trio_rooms": enable_trio_for_testing, "supports_duel_rooms": enable_duel_for_testing}, 1)
 
 
 func recover_account(recovery_account_id: String, recovery_code: String) -> bool:
@@ -389,6 +393,8 @@ func request_room_resync() -> bool:
 
 func create_lobby(room_name: String, is_private: bool, password: String = "", match_mode: String = "classic", fill_empty_seats_with_bots: bool = false, bot_difficulty: int = 1, game_type: String = "casual") -> bool:
 	if not is_directory_connected() or is_in_room():
+		return false
+	if DuelSchedule.is_duel(match_mode) and not server_supports_duel_rooms:
 		return false
 	if TrioSchedule.is_trio(match_mode) and not server_supports_trio_rooms:
 		return false
@@ -752,6 +758,7 @@ func _handle_directory_state(message: Dictionary) -> void:
 		return
 	server_supports_four_turbo = bool(message.get("supports_four_turbo", false))
 	server_supports_four_extended = bool(message.get("supports_four_extended", false))
+	server_supports_duel_rooms = enable_duel_for_testing and bool(message.get("supports_duel_rooms", false))
 	server_supports_trio_rooms = enable_trio_for_testing and bool(message.get("supports_trio_rooms", false))
 	lobbies.clear()
 	var lobby_data: Variant = message.get("lobbies", [])
@@ -1129,19 +1136,23 @@ func _store_first_turn_roll_state(data: Variant) -> void:
 	first_turn_roll_state["values"] = values
 
 func get_room_player_count() -> int:
+	if DuelSchedule.is_duel(current_room_match_mode):
+		return DuelSchedule.SEAT_COUNT
 	return TrioSchedule.SEAT_COUNT if TrioSchedule.is_trio(current_room_match_mode) else PLAYER_COUNT
 
 
 func _normalize_mode(mode: String) -> String:
-	return mode if TrioSchedule.is_trio(mode) else Schedule.normalize(mode)
+	return mode if DuelSchedule.is_duel(mode) or TrioSchedule.is_trio(mode) else Schedule.normalize(mode)
 
 
 func _mode_round_count(mode: String) -> int:
+	if DuelSchedule.is_duel(mode):
+		return DuelSchedule.round_count(mode)
 	return TrioSchedule.round_count(mode) if TrioSchedule.is_trio(mode) else Schedule.round_count(mode)
 
 
 func _is_casual_only(mode: String) -> bool:
-	return TrioSchedule.is_trio(mode) or Schedule.is_casual_only(mode)
+	return DuelSchedule.is_duel(mode) or TrioSchedule.is_trio(mode) or Schedule.is_casual_only(mode)
 
 
 func _store_room_settings(message: Dictionary) -> void:

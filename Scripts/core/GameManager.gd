@@ -3,6 +3,7 @@ extends Control
 const PhoneTable = preload("res://Scripts/ui/MobileTableLayout.gd")
 
 
+const DuelSchedule = preload("res://Scripts/core/TwoPlayerSchedule.gd")
 const TrioSchedule = preload("res://Scripts/core/ThreePlayerSchedule.gd")
 const PLAYER_NAMES := ["Андрей", "Rhysand", "Azriel", "Cassian"]
 const HUMAN_PLAYER_INDEX := 0
@@ -2159,9 +2160,10 @@ func _show_stage_announcement_if_needed(round_type: int, round_number: int, matc
 func _get_stage_first_round_number(round_type: int, match_mode: String = FourPlayerSchedule.CLASSIC) -> int:
 	if round_type == Round.RoundType.NORMAL:
 		return -1
-	if TrioSchedule.is_trio(match_mode):
-		for number in range(1, TrioSchedule.round_count(match_mode) + 1):
-			if int(TrioSchedule.round_plan(match_mode, number).get("round_type", -1)) == round_type:
+	if DuelSchedule.is_duel(match_mode) or TrioSchedule.is_trio(match_mode):
+		var plan_source = DuelSchedule if DuelSchedule.is_duel(match_mode) else TrioSchedule
+		for number in range(1, plan_source.round_count(match_mode) + 1):
+			if int(plan_source.round_plan(match_mode, number).get("round_type", -1)) == round_type:
 				return number
 		return -1
 	return FourPlayerSchedule.stage_start(match_mode, round_type)
@@ -2824,7 +2826,7 @@ func _add_remote_lobby_card(summary: Dictionary, parent: Container) -> void:
 
 
 func _is_lan_test_build() -> bool:
-	return OS.has_feature("turbo_lan_test") or OS.has_feature("trio_lan_test")
+	return OS.has_feature("turbo_lan_test") or OS.has_feature("trio_lan_test") or OS.has_feature("duel_lan_test")
 
 
 func _get_remote_game_server_host() -> String:
@@ -2972,6 +2974,9 @@ func _show_remote_create_lobby_menu() -> void:
 	if remote_enet_match != null and remote_enet_match.server_supports_trio_rooms:
 		remote_room_match_mode_selector.add_item(_remote_alternate_mode_label(TrioSchedule.STANDARD), 4)
 		remote_room_match_mode_selector.add_item(_remote_alternate_mode_label(TrioSchedule.TURBO), 5)
+	if remote_enet_match != null and remote_enet_match.server_supports_duel_rooms:
+		remote_room_match_mode_selector.add_item(_remote_alternate_mode_label(DuelSchedule.STANDARD), 6)
+		remote_room_match_mode_selector.add_item(_remote_alternate_mode_label(DuelSchedule.TURBO), 7)
 	remote_room_match_mode_selector.item_selected.connect(_on_remote_room_match_mode_selected)
 	remote_room_match_mode_selector.custom_minimum_size = Vector2(0.0, 52.0)
 	remote_room_match_mode_selector.add_theme_font_size_override("font_size", 19)
@@ -3025,15 +3030,19 @@ func _get_remote_selected_mode(selector: OptionButton) -> String:
 			3: return FourPlayerSchedule.EXTENDED
 			4: return TrioSchedule.STANDARD
 			5: return TrioSchedule.TURBO
+			6: return DuelSchedule.STANDARD
+			7: return DuelSchedule.TURBO
 	return FourPlayerSchedule.CLASSIC
 
 
 func _remote_mode_is_casual_only(mode: String) -> bool:
-	return TrioSchedule.is_trio(mode) or FourPlayerSchedule.is_casual_only(mode)
+	return DuelSchedule.is_duel(mode) or TrioSchedule.is_trio(mode) or FourPlayerSchedule.is_casual_only(mode)
 
 
 func _remote_alternate_mode_item_id(mode: String) -> int:
 	match mode:
+		DuelSchedule.STANDARD: return 6
+		DuelSchedule.TURBO: return 7
 		TrioSchedule.STANDARD: return 4
 		TrioSchedule.TURBO: return 5
 		FourPlayerSchedule.EXTENDED: return 3
@@ -3041,6 +3050,10 @@ func _remote_alternate_mode_item_id(mode: String) -> int:
 
 
 func _remote_alternate_mode_label(mode: String) -> String:
+	if mode == DuelSchedule.STANDARD:
+		return tr("REMOTE_DUEL_STANDARD_MODE")
+	if mode == DuelSchedule.TURBO:
+		return tr("REMOTE_DUEL_TURBO_MODE")
 	if mode == TrioSchedule.STANDARD:
 		return tr("REMOTE_TRIO_STANDARD_MODE")
 	if mode == TrioSchedule.TURBO:
@@ -4793,12 +4806,14 @@ func _refresh_network_main_table() -> void:
 func _refresh_network_main_waiting_state() -> void:
 	var source = _get_active_network_match()
 	if source == remote_enet_match and remote_enet_match != null:
-		var show_upper: bool = remote_enet_match.get_room_player_count() == 4
-		player_panels[2].visible = show_upper
-		avatar_badges[2].visible = show_upper
-		if not show_upper:
-			bot_card_back_holders[1].visible = false
-			trick_card_views[2].visible = false
+		var count: int = remote_enet_match.get_room_player_count()
+		for slot in range(1, 4):
+			var occupied := count == 4 or (count == 3 and slot != 2) or (count == 2 and slot == 2)
+			player_panels[slot].visible = occupied
+			avatar_badges[slot].visible = occupied
+			if not occupied:
+				bot_card_back_holders[slot - 1].visible = false
+				trick_card_views[slot].visible = false
 	phase_label.text = tr("WAITING_NETWORK_PHASE")
 	trump_label.text = tr("WAITING_NETWORK_TRUMP")
 	action_label.visible = true
@@ -5020,7 +5035,10 @@ func _refresh_network_main_deck(snapshot: Dictionary, round_data: Dictionary) ->
 
 
 func _network_seat_count(snapshot: Dictionary) -> int:
-	return 3 if TrioSchedule.is_trio(str(snapshot.get("match_mode", ""))) else 4
+	var mode := str(snapshot.get("match_mode", ""))
+	if DuelSchedule.is_duel(mode):
+		return 2
+	return 3 if TrioSchedule.is_trio(mode) else 4
 
 
 func _network_slot_for_player(player_index: int, viewer_index: int, snapshot: Dictionary) -> int:
@@ -5029,13 +5047,17 @@ func _network_slot_for_player(player_index: int, viewer_index: int, snapshot: Di
 		return -1
 	var offset := posmod(player_index - viewer_index, count)
 	# Keep the local player at the bottom, and use both outer seats for Trio.
+	if count == 2:
+		return offset * 2
 	return 3 if count == 3 and offset == 2 else offset
 
 
 func _network_player_for_slot(slot: int, viewer_index: int, snapshot: Dictionary) -> int:
 	var count := _network_seat_count(snapshot)
-	if slot < 0 or slot > 3 or (count == 3 and slot == 2):
+	if slot < 0 or slot > 3 or (count == 3 and slot == 2) or (count == 2 and slot % 2 != 0):
 		return -1
+	if count == 2:
+		return posmod(viewer_index + (1 if slot == 2 else 0), count)
 	return posmod(viewer_index + (2 if count == 3 and slot == 3 else slot), count)
 
 
@@ -5046,6 +5068,8 @@ func _network_trio_raise(control: Control, slot: int, snapshot: Dictionary) -> v
 
 
 func _network_round_count(mode: String) -> int:
+	if DuelSchedule.is_duel(mode):
+		return DuelSchedule.round_count(mode)
 	return TrioSchedule.round_count(mode) if TrioSchedule.is_trio(mode) else FourPlayerSchedule.round_count(mode)
 
 
@@ -14148,7 +14172,7 @@ func _refresh_score_sheet() -> void:
 
 
 func _get_planned_round(round_number: int, match_mode: String = FourPlayerSchedule.CLASSIC) -> Dictionary:
-	var plan := TrioSchedule.round_plan(match_mode, round_number) if TrioSchedule.is_trio(match_mode) else FourPlayerSchedule.round_plan(match_mode, round_number)
+	var plan := DuelSchedule.round_plan(match_mode, round_number) if DuelSchedule.is_duel(match_mode) else (TrioSchedule.round_plan(match_mode, round_number) if TrioSchedule.is_trio(match_mode) else FourPlayerSchedule.round_plan(match_mode, round_number))
 	if plan.is_empty():
 		return plan
 	var round_type := int(plan["round_type"])

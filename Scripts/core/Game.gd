@@ -3,7 +3,7 @@ class_name Game
 extends RefCounted
 
 
-const SUPPORTED_PLAYER_COUNTS := [3, 4]
+const SUPPORTED_PLAYER_COUNTS := [2, 3, 4]
 const DECK_CARD_COUNT := 36
 
 var players: Array[Player] = []

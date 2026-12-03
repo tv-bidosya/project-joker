@@ -12,6 +12,7 @@ const MAX_PACKET_BYTES := 65536
 const MAX_CLIENTS := 256
 const MAX_ROOMS := 100
 const Schedule = preload("res://Scripts/core/FourPlayerSchedule.gd")
+const DuelSchedule = preload("res://Scripts/core/TwoPlayerSchedule.gd")
 const TrioSchedule = preload("res://Scripts/core/ThreePlayerSchedule.gd")
 const TOTAL_ROUND_COUNT := Schedule.CLASSIC_TOTAL
 const NEXT_ROUND_DELAY_MSEC := 8000
@@ -52,6 +53,8 @@ var _room_id_by_peer: Dictionary = {}
 var _room_id_by_session_token: Dictionary = {}
 var _room_id_by_account_id: Dictionary = {}
 var _known_peer_ids: Dictionary = {}
+var enable_duel_for_testing := false
+var _duel_capable_peers: Dictionary = {}
 var enable_trio_for_testing := false
 var _trio_capable_peers: Dictionary = {}
 var _turbo_capable_peers: Dictionary = {}
@@ -115,6 +118,7 @@ func stop() -> void:
 	_room_id_by_session_token.clear()
 	_room_id_by_account_id.clear()
 	_known_peer_ids.clear()
+	_duel_capable_peers.clear()
 	_trio_capable_peers.clear()
 	_turbo_capable_peers.clear()
 	_extended_capable_peers.clear()
@@ -382,6 +386,8 @@ func _handle_directory_request(sender_peer_id: int, message: Dictionary) -> void
 	if not _account_id_by_peer.has(sender_peer_id):
 		_send(sender_peer_id, {"type": "account_rejected", "reason": "account_required"})
 		return
+	if enable_duel_for_testing and bool(message.get("supports_duel_rooms", false)):
+		_duel_capable_peers[sender_peer_id] = true
 	if enable_trio_for_testing and bool(message.get("supports_trio_rooms", false)):
 		_trio_capable_peers[sender_peer_id] = true
 	if bool(message.get("supports_four_turbo", false)):
@@ -630,6 +636,9 @@ func _handle_update_room_settings(sender_peer_id: int, message: Dictionary) -> v
 	var requested_mode := _sanitize_match_mode(str(message.get("match_mode", old_mode)))
 	# Alternate schedules are chosen when the room is created, so an existing room cannot
 	# turn into a format unsupported by players already seated in it.
+	if old_mode != requested_mode and (DuelSchedule.is_duel(old_mode) or DuelSchedule.is_duel(requested_mode)):
+		_reject_room_action(sender_peer_id, "duel_fixed_at_creation")
+		return
 	if old_mode != requested_mode and (TrioSchedule.is_trio(old_mode) or TrioSchedule.is_trio(requested_mode)):
 		_reject_room_action(sender_peer_id, "trio_fixed_at_creation")
 		return
@@ -1351,7 +1360,7 @@ func _restore_persistent_rooms() -> void:
 			continue
 		var match_mode := _sanitize_match_mode(str(room_data.get("match_mode", MATCH_MODE_CLASSIC)))
 		var seat_count := _mode_player_count(match_mode)
-		if (TrioSchedule.is_trio(match_mode) and not enable_trio_for_testing) or match_host.game.players.size() != seat_count:
+		if (DuelSchedule.is_duel(match_mode) and not enable_duel_for_testing) or (TrioSchedule.is_trio(match_mode) and not enable_trio_for_testing) or match_host.game.players.size() != seat_count:
 			continue
 		var token_by_player := {}
 		var player_by_token := {}
@@ -1448,7 +1457,7 @@ func _restore_persistent_rooms() -> void:
 
 
 func _is_restored_host_finished(match_host: LocalMatchHost, mode: String) -> bool:
-	return match_host.game.round_number >= (TrioSchedule.round_count(mode) if TrioSchedule.is_trio(mode) else Schedule.round_count(mode)) and match_host.game.current_round.state == Round.State.FINISHED
+	return match_host.game.round_number >= _mode_round_count(mode) and match_host.game.current_round.state == Round.State.FINISHED
 
 
 func _record_completed_match_if_needed(room: Dictionary) -> void:
@@ -1711,7 +1720,8 @@ func _send_directory_state(target_peer_id: int) -> void:
 		"supports_four_turbo": true,
 		"supports_four_extended": true,
 		"supports_trio_rooms": enable_trio_for_testing and _trio_capable_peers.has(target_peer_id),
-		"lobbies": _create_room_summaries(_turbo_capable_peers.has(target_peer_id), _extended_capable_peers.has(target_peer_id), enable_trio_for_testing and _trio_capable_peers.has(target_peer_id)),
+		"supports_duel_rooms": enable_duel_for_testing and _duel_capable_peers.has(target_peer_id),
+		"lobbies": _create_room_summaries(_turbo_capable_peers.has(target_peer_id), _extended_capable_peers.has(target_peer_id), enable_trio_for_testing and _trio_capable_peers.has(target_peer_id), enable_duel_for_testing and _duel_capable_peers.has(target_peer_id)),
 		"current_room_id": int(_room_id_by_peer.get(target_peer_id, 0))
 	})
 
@@ -1723,14 +1733,14 @@ func _broadcast_directory_state() -> void:
 			_send_directory_state(peer_id)
 
 
-func _create_room_summaries(include_turbo: bool = true, include_extended: bool = true, include_trio: bool = false) -> Array[Dictionary]:
+func _create_room_summaries(include_turbo: bool = true, include_extended: bool = true, include_trio: bool = false, include_duel: bool = false) -> Array[Dictionary]:
 	var summaries: Array[Dictionary] = []
 	var room_ids: Array = _rooms.keys()
 	room_ids.sort()
 	for room_id_variant in room_ids:
 		var room: Dictionary = _rooms[int(room_id_variant)]
 		var mode := str(room.get("match_mode", MATCH_MODE_CLASSIC))
-		if (not include_trio and TrioSchedule.is_trio(mode)) or (not include_turbo and mode == Schedule.TURBO) or (not include_extended and mode == Schedule.EXTENDED):
+		if (not include_duel and DuelSchedule.is_duel(mode)) or (not include_trio and TrioSchedule.is_trio(mode)) or (not include_turbo and mode == Schedule.TURBO) or (not include_extended and mode == Schedule.EXTENDED):
 			continue
 		var match_host: LocalMatchHost = room.get("match_host")
 		var player_by_peer: Dictionary = room.get("player_by_peer", {})
@@ -1862,6 +1872,8 @@ func _assign_room_owner(room: Dictionary) -> void:
 
 
 func _mode_capability_error(mode: String, peer_id: int) -> String:
+	if DuelSchedule.is_duel(mode) and (not enable_duel_for_testing or not _duel_capable_peers.has(peer_id)):
+		return "duel_client_required"
 	if TrioSchedule.is_trio(mode) and (not enable_trio_for_testing or not _trio_capable_peers.has(peer_id)):
 		return "trio_client_required"
 	if mode == Schedule.TURBO and not _turbo_capable_peers.has(peer_id):
@@ -1872,15 +1884,17 @@ func _mode_capability_error(mode: String, peer_id: int) -> String:
 
 
 func _sanitize_match_mode(value: String) -> String:
-	return value if TrioSchedule.is_trio(value) else Schedule.normalize(value)
+	return value if DuelSchedule.is_duel(value) or TrioSchedule.is_trio(value) else Schedule.normalize(value)
 
 
 func _mode_player_count(mode: String) -> int:
+	if DuelSchedule.is_duel(mode):
+		return DuelSchedule.SEAT_COUNT
 	return TrioSchedule.SEAT_COUNT if TrioSchedule.is_trio(mode) else PLAYER_COUNT
 
 
 func _mode_is_casual_only(mode: String) -> bool:
-	return TrioSchedule.is_trio(mode) or Schedule.is_casual_only(mode)
+	return DuelSchedule.is_duel(mode) or TrioSchedule.is_trio(mode) or Schedule.is_casual_only(mode)
 
 
 func _sanitize_game_type(value: String) -> String:
@@ -1902,12 +1916,20 @@ func _dictionary_with_integer_keys(source_variant: Variant, seat_count: int = PL
 
 func _room_round_count(room: Dictionary) -> int:
 	var mode := str(room.get("match_mode", MATCH_MODE_CLASSIC))
-	return TrioSchedule.round_count(mode) if _room_player_count(room) == TrioSchedule.SEAT_COUNT else Schedule.round_count(mode)
+	return _mode_round_count(mode)
+
+
+func _mode_round_count(mode: String) -> int:
+	if DuelSchedule.is_duel(mode):
+		return DuelSchedule.round_count(mode)
+	return TrioSchedule.round_count(mode) if TrioSchedule.is_trio(mode) else Schedule.round_count(mode)
 
 
 func _get_scheduled_round_plan(room: Dictionary, round_number: int) -> Dictionary:
 	var mode := str(room.get("match_mode", MATCH_MODE_CLASSIC))
-	return TrioSchedule.round_plan(mode, round_number) if _room_player_count(room) == TrioSchedule.SEAT_COUNT else Schedule.round_plan(mode, round_number)
+	if DuelSchedule.is_duel(mode):
+		return DuelSchedule.round_plan(mode, round_number)
+	return TrioSchedule.round_plan(mode, round_number) if TrioSchedule.is_trio(mode) else Schedule.round_plan(mode, round_number)
 
 
 func _validate_protocol(target_peer_id: int, message: Dictionary) -> bool:
@@ -1968,6 +1990,7 @@ func _create_session_token() -> String:
 
 func _on_peer_disconnected(peer_id: int) -> void:
 	_known_peer_ids.erase(peer_id)
+	_duel_capable_peers.erase(peer_id)
 	_trio_capable_peers.erase(peer_id)
 	_turbo_capable_peers.erase(peer_id)
 	_extended_capable_peers.erase(peer_id)
