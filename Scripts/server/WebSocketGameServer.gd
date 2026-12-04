@@ -1841,7 +1841,13 @@ func _broadcast_to_room(room: Dictionary, message: Dictionary) -> void:
 
 
 func _send(target_peer_id: int, message: Dictionary) -> bool:
-	if peer == null or target_peer_id <= 0:
+	if peer == null or target_peer_id <= 0 or not _known_peer_ids.has(target_peer_id):
+		return false
+	# ENet can mark a second peer disconnected before emitting its callback.
+	# A room/directory broadcast inside the first callback must not queue
+	# packets to that closed transport, even if the app cache still lists it.
+	var target := peer.get_peer(target_peer_id)
+	if target == null or target.get_state() != ENetPacketPeer.STATE_CONNECTED or target.get_channels() == 0:
 		return false
 	peer.set_target_peer(target_peer_id)
 	var result := peer.put_packet(JSON.stringify(message).to_utf8_buffer())
