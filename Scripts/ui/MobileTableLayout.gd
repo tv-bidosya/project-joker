@@ -207,7 +207,7 @@ static func apply(main: Variant) -> void:
 		button.add_theme_font_size_override("font_size", 26)
 	main._queue_mobile_top_bar_layout()
 	rect(main.local_table_outer, Rect2(SAFE_LEFT + 10, 106, size.x - SAFE_LEFT - 36, size.y - 344))
-	for slot in main.player_panels.size():
+	for slot in mini(4, main.player_panels.size()):
 		player(main, main.player_panels[slot], slot)
 		avatar(main, main.avatar_badges[slot], slot)
 		trick(main, main.trick_card_views[slot], slot)

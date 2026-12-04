@@ -6,6 +6,7 @@ var server
 
 func _init() -> void:
 	server = Server.new()
+	server.enable_wide_for_testing = "--enable-wide-test" in OS.get_cmdline_user_args()
 	server.enable_duel_for_testing = "--enable-duel-test" in OS.get_cmdline_user_args()
 	server.enable_trio_for_testing = "--enable-trio-test" in OS.get_cmdline_user_args()
 	var result: int = server.start(_read_port_argument(), _read_bind_address(), _read_account_database_argument(), _read_match_database_argument())
@@ -52,4 +53,4 @@ func _read_bind_address() -> String:
 			return argument.trim_prefix("--bind=").strip_edges()
 	# Normal released servers keep their historical bind. The test flag alone
 	# is loopback-only; a physical-device trial explicitly selects a LAN IP.
-	return "127.0.0.1" if server.enable_trio_for_testing or server.enable_duel_for_testing else "0.0.0.0"
+	return "127.0.0.1" if server.enable_trio_for_testing or server.enable_duel_for_testing or server.enable_wide_for_testing else "0.0.0.0"

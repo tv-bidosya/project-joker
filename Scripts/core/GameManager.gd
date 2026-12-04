@@ -3,6 +3,7 @@ extends Control
 const PhoneTable = preload("res://Scripts/ui/MobileTableLayout.gd")
 
 
+const WideSchedule = preload("res://Scripts/core/WidePlayerSchedule.gd")
 const DuelSchedule = preload("res://Scripts/core/TwoPlayerSchedule.gd")
 const TrioSchedule = preload("res://Scripts/core/ThreePlayerSchedule.gd")
 const PLAYER_NAMES := ["Андрей", "Rhysand", "Azriel", "Cassian"]
@@ -1096,9 +1097,9 @@ func _relayout_phone_table() -> void:
 
 
 func _configure_mobile_avatar_actions() -> void:
-	if not mobile_table_layout or not avatar_profile_buttons.is_empty():
+	if not mobile_table_layout:
 		return
-	for slot in avatar_badges.size():
+	for slot in range(avatar_profile_buttons.size(), avatar_badges.size()):
 		var badge := avatar_badges[slot]
 		badge.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 		badge.gui_input.connect(func(event: InputEvent):
@@ -1194,7 +1195,7 @@ func _show_mobile_player_profile(slot: int) -> void:
 		return
 	_close_mobile_avatar_actions()
 	_close_mobile_player_profile()
-	var player_name := game.players[slot].display_name
+	var player_name := game.players[slot].display_name if slot < game.players.size() else tr("Игрок %d") % (slot + 1)
 	if _is_steam_p2p_main_table_active():
 		var snapshot := _get_network_main_snapshot()
 		var player_index := _network_player_for_slot(slot, int(snapshot.get("recipient_player_index", 0)), snapshot)
@@ -1473,7 +1474,7 @@ func _create_mobile_readonly_scroll_inputs() -> void:
 	score_sheet_touch_scroll = scroll_script.new()
 	score_sheet_touch_scroll.name = "ScoreSheetTouchScroll"
 	add_child(score_sheet_touch_scroll)
-	score_sheet_touch_scroll.configure(score_sheet_scroll, func(): return is_score_sheet_visible and not menu_overlay.visible)
+	score_sheet_touch_scroll.configure(score_sheet_scroll, func(): return is_score_sheet_visible and not menu_overlay.visible, true)
 	score_sheet_scroll.mouse_filter = Control.MOUSE_FILTER_STOP
 	score_sheet_grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	mobile_premove_hint = Label.new()
@@ -2160,8 +2161,8 @@ func _show_stage_announcement_if_needed(round_type: int, round_number: int, matc
 func _get_stage_first_round_number(round_type: int, match_mode: String = FourPlayerSchedule.CLASSIC) -> int:
 	if round_type == Round.RoundType.NORMAL:
 		return -1
-	if DuelSchedule.is_duel(match_mode) or TrioSchedule.is_trio(match_mode):
-		var plan_source = DuelSchedule if DuelSchedule.is_duel(match_mode) else TrioSchedule
+	if WideSchedule.accepts(match_mode) or DuelSchedule.is_duel(match_mode) or TrioSchedule.is_trio(match_mode):
+		var plan_source = WideSchedule if WideSchedule.accepts(match_mode) else (DuelSchedule if DuelSchedule.is_duel(match_mode) else TrioSchedule)
 		for number in range(1, plan_source.round_count(match_mode) + 1):
 			if int(plan_source.round_plan(match_mode, number).get("round_type", -1)) == round_type:
 				return number
@@ -2826,7 +2827,7 @@ func _add_remote_lobby_card(summary: Dictionary, parent: Container) -> void:
 
 
 func _is_lan_test_build() -> bool:
-	return OS.has_feature("turbo_lan_test") or OS.has_feature("trio_lan_test") or OS.has_feature("duel_lan_test")
+	return OS.has_feature("turbo_lan_test") or OS.has_feature("trio_lan_test") or OS.has_feature("duel_lan_test") or OS.has_feature("wide_lan_test")
 
 
 func _get_remote_game_server_host() -> String:
@@ -2977,6 +2978,9 @@ func _show_remote_create_lobby_menu() -> void:
 	if remote_enet_match != null and remote_enet_match.server_supports_duel_rooms:
 		remote_room_match_mode_selector.add_item(_remote_alternate_mode_label(DuelSchedule.STANDARD), 6)
 		remote_room_match_mode_selector.add_item(_remote_alternate_mode_label(DuelSchedule.TURBO), 7)
+	if remote_enet_match != null and remote_enet_match.server_supports_wide_rooms:
+		for mode in [WideSchedule.FIVE_STANDARD, WideSchedule.FIVE_TURBO, WideSchedule.SIX_STANDARD, WideSchedule.SIX_TURBO]:
+			remote_room_match_mode_selector.add_item(_remote_alternate_mode_label(mode), _remote_alternate_mode_item_id(mode))
 	remote_room_match_mode_selector.item_selected.connect(_on_remote_room_match_mode_selected)
 	remote_room_match_mode_selector.custom_minimum_size = Vector2(0.0, 52.0)
 	remote_room_match_mode_selector.add_theme_font_size_override("font_size", 19)
@@ -3032,15 +3036,23 @@ func _get_remote_selected_mode(selector: OptionButton) -> String:
 			5: return TrioSchedule.TURBO
 			6: return DuelSchedule.STANDARD
 			7: return DuelSchedule.TURBO
+			8: return WideSchedule.FIVE_STANDARD
+			9: return WideSchedule.FIVE_TURBO
+			10: return WideSchedule.SIX_STANDARD
+			11: return WideSchedule.SIX_TURBO
 	return FourPlayerSchedule.CLASSIC
 
 
 func _remote_mode_is_casual_only(mode: String) -> bool:
-	return DuelSchedule.is_duel(mode) or TrioSchedule.is_trio(mode) or FourPlayerSchedule.is_casual_only(mode)
+	return WideSchedule.accepts(mode) or DuelSchedule.is_duel(mode) or TrioSchedule.is_trio(mode) or FourPlayerSchedule.is_casual_only(mode)
 
 
 func _remote_alternate_mode_item_id(mode: String) -> int:
 	match mode:
+		WideSchedule.FIVE_STANDARD: return 8
+		WideSchedule.FIVE_TURBO: return 9
+		WideSchedule.SIX_STANDARD: return 10
+		WideSchedule.SIX_TURBO: return 11
 		DuelSchedule.STANDARD: return 6
 		DuelSchedule.TURBO: return 7
 		TrioSchedule.STANDARD: return 4
@@ -3050,6 +3062,11 @@ func _remote_alternate_mode_item_id(mode: String) -> int:
 
 
 func _remote_alternate_mode_label(mode: String) -> String:
+	match mode:
+		WideSchedule.FIVE_STANDARD: return tr("REMOTE_FIVE_STANDARD_MODE")
+		WideSchedule.FIVE_TURBO: return tr("REMOTE_FIVE_TURBO_MODE")
+		WideSchedule.SIX_STANDARD: return tr("REMOTE_SIX_STANDARD_MODE")
+		WideSchedule.SIX_TURBO: return tr("REMOTE_SIX_TURBO_MODE")
 	if mode == DuelSchedule.STANDARD:
 		return tr("REMOTE_DUEL_STANDARD_MODE")
 	if mode == DuelSchedule.TURBO:
@@ -4807,8 +4824,10 @@ func _refresh_network_main_waiting_state() -> void:
 	var source = _get_active_network_match()
 	if source == remote_enet_match and remote_enet_match != null:
 		var count: int = remote_enet_match.get_room_player_count()
-		for slot in range(1, 4):
-			var occupied := count == 4 or (count == 3 and slot != 2) or (count == 2 and slot == 2)
+		if count >= 5:
+			_ensure_wide_table_elements()
+		for slot in range(1, player_panels.size()):
+			var occupied := (count == 6 or (count == 5 and slot != 3)) if count >= 5 else slot < 4 and (count == 4 or (count == 3 and slot != 2) or (count == 2 and slot == 2))
 			player_panels[slot].visible = occupied
 			avatar_badges[slot].visible = occupied
 			if not occupied:
@@ -5036,6 +5055,8 @@ func _refresh_network_main_deck(snapshot: Dictionary, round_data: Dictionary) ->
 
 func _network_seat_count(snapshot: Dictionary) -> int:
 	var mode := str(snapshot.get("match_mode", ""))
+	if WideSchedule.accepts(mode):
+		return WideSchedule.seats(mode)
 	if DuelSchedule.is_duel(mode):
 		return 2
 	return 3 if TrioSchedule.is_trio(mode) else 4
@@ -5047,6 +5068,10 @@ func _network_slot_for_player(player_index: int, viewer_index: int, snapshot: Di
 		return -1
 	var offset := posmod(player_index - viewer_index, count)
 	# Keep the local player at the bottom, and use both outer seats for Trio.
+	if count == 6:
+		return offset
+	if count == 5:
+		return offset + (1 if offset >= 3 else 0)
 	if count == 2:
 		return offset * 2
 	return 3 if count == 3 and offset == 2 else offset
@@ -5054,6 +5079,10 @@ func _network_slot_for_player(player_index: int, viewer_index: int, snapshot: Di
 
 func _network_player_for_slot(slot: int, viewer_index: int, snapshot: Dictionary) -> int:
 	var count := _network_seat_count(snapshot)
+	if count >= 5:
+		if slot < 0 or slot >= 6 or (count == 5 and slot == 3):
+			return -1
+		return posmod(viewer_index + slot - (1 if count == 5 and slot >= 4 else 0), count)
 	if slot < 0 or slot > 3 or (count == 3 and slot == 2) or (count == 2 and slot % 2 != 0):
 		return -1
 	if count == 2:
@@ -5061,19 +5090,81 @@ func _network_player_for_slot(slot: int, viewer_index: int, snapshot: Dictionary
 	return posmod(viewer_index + (2 if count == 3 and slot == 3 else slot), count)
 
 
-func _network_trio_raise(control: Control, slot: int, snapshot: Dictionary) -> void:
-	if _network_seat_count(snapshot) == 3 and slot in [1, 3]:
+func _place_network_slot(control: Control, slot: int, snapshot: Dictionary, kind: String) -> void:
+	if _network_seat_count(snapshot) >= 5:
+		_place_wide_table_element(control, slot, kind)
+	elif _network_seat_count(snapshot) == 3 and slot in [1, 3]:
 		var raise_by := 96.0 if mobile_table_layout else 114.0
 		control.position.y -= raise_by
 
 
+
+func _place_wide_table_element(control: Control, slot: int, kind: String) -> void:
+	if slot < 0 or slot >= 6:
+		return
+	var screen := get_viewport_rect().size
+	var centers := [Vector2(0.50, 0.695), Vector2(0.17, 0.50), Vector2(0.22, 0.255), Vector2(0.50, 0.165), Vector2(0.78, 0.255), Vector2(0.83, 0.50)]
+	var center: Vector2 = centers[slot] * screen
+	var panel_width := clampf(screen.x * 0.16, 160.0, 320.0)
+	var panel_height := clampf(screen.y * 0.11, 89.0, 119.0)
+	var avatar_size := clampf(screen.y * 0.071, 45.0, 77.0)
+	var box := Rect2(center - Vector2(panel_width, panel_height) * 0.5, Vector2(panel_width, panel_height))
+	var label := player_labels[slot]
+	match kind:
+		"panel":
+			label.clip_text = true
+			label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			label.add_theme_font_size_override("font_size", 23 if mobile_table_layout else 17)
+			player_stats_labels[slot].set_meta("phone_side_panel", false)
+			player_stats_labels[slot].custom_minimum_size.y = 28
+		"avatar":
+			var direction := 1.0 if slot >= 4 else -1.0
+			var x := center.x + (panel_width * 0.5 + avatar_size * 0.5 + 9.0) * direction
+			box = Rect2(Vector2(x, center.y) - Vector2.ONE * avatar_size * 0.5, Vector2.ONE * avatar_size)
+		"trick":
+			var positions := [Vector2(0.50, 0.565), Vector2(0.414, 0.49), Vector2(0.438, 0.385), Vector2(0.50, 0.335), Vector2(0.562, 0.385), Vector2(0.586, 0.49)]
+			var card_size := Vector2(clampf(screen.y * 0.090, 62.0, 108.0), clampf(screen.y * 0.122, 84.0, 150.0))
+			if control.has_method("set_card_size"):
+				control.set_card_size(card_size)
+			box = Rect2(positions[slot] * screen - card_size * 0.5, card_size)
+		"backs":
+			var back_size := Vector2(42.0, 57.0) if mobile_table_layout else Vector2(30.0, 42.0)
+			var width := back_size.x * 2.0
+			var x := box.position.x - width - 8.0 if slot >= 4 else box.end.x + 8.0
+			box = Rect2(x, center.y - back_size.y * 0.5, width, back_size.y)
+			for index in control.get_child_count():
+				var card: Control = control.get_child(index)
+				card.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
+				card.position = Vector2(float(index) * back_size.x * 0.47, 0.0)
+				card.size = back_size
+		"dealer", "lead":
+			var marker_size := Vector2(48.0, 38.0) if kind == "dealer" else Vector2(114.0, 38.0)
+			var x := center.x - marker_size.x - 7.0 if kind == "dealer" else center.x + 7.0
+			box = Rect2(x, box.end.y + 4.0, marker_size.x, marker_size.y)
+	PhoneTable.rect(control, box)
+
+
 func _network_round_count(mode: String) -> int:
+	if WideSchedule.accepts(mode):
+		return WideSchedule.round_count(mode)
 	if DuelSchedule.is_duel(mode):
 		return DuelSchedule.round_count(mode)
 	return TrioSchedule.round_count(mode) if TrioSchedule.is_trio(mode) else FourPlayerSchedule.round_count(mode)
 
 
+func _ensure_wide_table_elements() -> void:
+	if player_panels.size() >= 6:
+		return
+	_create_player_panels(6)
+	_create_player_avatar_badges(6)
+	_create_trick_slots(6)
+	_create_bot_card_backs(6)
+	_configure_mobile_avatar_actions()
+
+
 func _refresh_network_main_players(snapshot: Dictionary, viewer_index: int, active_player_index: int) -> void:
+	if _network_seat_count(snapshot) >= 5:
+		_ensure_wide_table_elements()
 	for visual_slot in player_panels.size():
 		var occupied := _network_player_for_slot(visual_slot, viewer_index, snapshot) >= 0
 		player_panels[visual_slot].visible = occupied
@@ -5091,7 +5182,7 @@ func _refresh_network_main_players(snapshot: Dictionary, viewer_index: int, acti
 		var player_data: Dictionary = players_by_index.get(player_index, {})
 		var panel: PanelContainer = player_panels[relative_slot]
 		_place_player_panel(panel, relative_slot)
-		_network_trio_raise(panel, relative_slot, snapshot)
+		_place_network_slot(panel, relative_slot, snapshot, "panel")
 		var is_current := player_index == active_player_index
 		panel.add_theme_stylebox_override("panel", active_human_player_panel_style if is_current and relative_slot == HUMAN_PLAYER_INDEX else active_player_panel_style if is_current else human_player_panel_style if relative_slot == HUMAN_PLAYER_INDEX else player_panel_style)
 
@@ -5129,7 +5220,7 @@ func _refresh_network_main_players(snapshot: Dictionary, viewer_index: int, acti
 
 		var avatar_badge: PanelContainer = avatar_badges[relative_slot]
 		_place_player_avatar_badge(avatar_badge, relative_slot)
-		_network_trio_raise(avatar_badge, relative_slot, snapshot)
+		_place_network_slot(avatar_badge, relative_slot, snapshot, "avatar")
 		avatar_badge.tooltip_text = tr("PLAYER_TOOLTIP") % str(player_data.get("display_name", "Игрок"))
 		_set_avatar_turn_active(relative_slot, is_current)
 		var avatar_texture: Texture2D = _get_network_player_avatar_texture(player_index)
@@ -5157,7 +5248,7 @@ func _refresh_network_main_card_backs(players_by_index: Dictionary, viewer_index
 		var player_data: Dictionary = players_by_index.get(player_index, {})
 		var visible_card_count: int = mini(3, int(player_data.get("cards_in_hand", 0)))
 		_place_bot_card_back_holder(holder, relative_slot)
-		_network_trio_raise(holder, relative_slot, snapshot)
+		_place_network_slot(holder, relative_slot, snapshot, "backs")
 		holder.visible = visible_card_count > 0
 		for card_index in holder.get_child_count():
 			var card_back: Control = holder.get_child(card_index) as Control
@@ -5204,7 +5295,7 @@ func _refresh_network_main_trick(snapshot: Dictionary, viewer_index: int, active
 			continue
 		var card_view: CardView = trick_card_views[relative_slot]
 		_place_trick_slot(card_view, relative_slot)
-		_network_trio_raise(card_view, relative_slot, snapshot)
+		_place_network_slot(card_view, relative_slot, snapshot, "trick")
 		card_view.set_card(card)
 		card_view.set_status(_get_network_main_trick_card_status(card, card_index, trick_data))
 		card_view.set_winner_highlight(player_index == winner_index)
@@ -5293,7 +5384,7 @@ func _present_next_network_card_event(viewer_index: int) -> void:
 		var played_card: Card = _create_network_table_card(event.get("card", {}))
 		if played_card != null:
 			_place_trick_slot(card_view, relative_slot)
-			_network_trio_raise(card_view, relative_slot, _get_network_main_snapshot())
+			_place_network_slot(card_view, relative_slot, _get_network_main_snapshot(), "trick")
 			card_view.set_card(played_card)
 			card_view.set_status("")
 			card_view.set_winner_highlight(false)
@@ -5980,7 +6071,7 @@ func _refresh_network_main_markers(snapshot: Dictionary, round_data: Dictionary,
 		dealer_marker.visible = slot >= 0
 		if slot >= 0:
 			_place_table_marker(dealer_marker, slot, true)
-			_network_trio_raise(dealer_marker, slot, snapshot)
+			_place_network_slot(dealer_marker, slot, snapshot, "dealer")
 
 	var lead_player_index: int = int(round_data.get("lead_player_index", -1))
 	lead_marker.visible = lead_player_index >= 0 and state == Round.State.PLAYING
@@ -5989,10 +6080,11 @@ func _refresh_network_main_markers(snapshot: Dictionary, round_data: Dictionary,
 		lead_marker.visible = slot >= 0
 		if slot >= 0:
 			_place_table_marker(lead_marker, slot, false)
-			_network_trio_raise(lead_marker, slot, snapshot)
+			_place_network_slot(lead_marker, slot, snapshot, "lead")
 
 
 func _refresh_network_main_score_sheet(snapshot: Dictionary, round_data: Dictionary) -> void:
+	score_sheet_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO if _network_seat_count(snapshot) >= 5 else ScrollContainer.SCROLL_MODE_DISABLED
 	score_sheet_toggle_button.text = _get_score_sheet_button_text()
 	score_sheet_toggle_button.disabled = false
 	score_sheet_panel.visible = is_score_sheet_visible
@@ -9953,8 +10045,8 @@ func _refresh_first_turn_roll_panel(network_state: Dictionary = {}, network_seat
 
 func _get_first_turn_roll_player_names(network_seats: Array) -> Array[String]:
 	var player_names: Array[String] = []
-	player_names.resize(PLAYER_NAMES.size())
-	for player_index in PLAYER_NAMES.size():
+	player_names.resize(maxi(PLAYER_NAMES.size(), network_seats.size()))
+	for player_index in player_names.size():
 		player_names[player_index] = game.players[player_index].display_name if player_index < game.players.size() else tr("Игрок %d") % (player_index + 1)
 	for seat_variant in network_seats:
 		if not (seat_variant is Dictionary):
@@ -12999,6 +13091,8 @@ func _refresh_header() -> void:
 
 
 func _refresh_player_panels() -> void:
+	for extra in range(game.players.size(), player_panels.size()):
+		player_panels[extra].visible = false
 	for player_index in game.players.size():
 		player_panels[player_index].visible = true
 		_place_player_panel(player_panels[player_index], player_index)
@@ -13367,11 +13461,11 @@ func _load_avatar_texture_from_path(texture_path: String) -> Texture2D:
 	return ResourceLoader.load(texture_path, "Texture2D") as Texture2D
 
 
-func _create_player_avatar_badges() -> void:
+func _create_player_avatar_badges(total: int = 4) -> void:
 	undo_vote_states.resize(PLAYER_NAMES.size())
 	undo_vote_states.fill(UndoVoteState.NONE)
 	var turn_glow_material := _create_avatar_turn_glow_material()
-	for player_index in PLAYER_NAMES.size():
+	for player_index in range(avatar_badges.size(), total):
 		var badge := PanelContainer.new()
 		badge.tooltip_text = tr("PLAYER_AVATAR_TOOLTIP")
 		badge.add_theme_stylebox_override("panel", avatar_badge_style)
@@ -13522,6 +13616,9 @@ func _create_player_avatar_badges() -> void:
 
 func _refresh_player_avatar_badges() -> void:
 	for player_index in avatar_badges.size():
+		if player_index >= game.players.size():
+			avatar_badges[player_index].visible = false
+			continue
 		avatar_badges[player_index].visible = true
 		_place_player_avatar_badge(avatar_badges[player_index], player_index)
 		var is_current := (
@@ -13770,6 +13867,8 @@ func _create_avatar_turn_glow_material() -> ShaderMaterial:
 
 
 func _place_player_avatar_badge(badge: PanelContainer, player_index: int) -> void:
+	if player_index < 0 or player_index > 3:
+		return
 	if mobile_table_layout:
 		PhoneTable.avatar(self, badge, player_index)
 		return
@@ -14054,6 +14153,7 @@ func _get_displayed_joker_forced_card_rank() -> Trick.ForcedCardRank:
 
 
 func _refresh_score_sheet() -> void:
+	score_sheet_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	score_sheet_panel.visible = is_score_sheet_visible
 	if mobile_table_layout:
 		if is_instance_valid(mobile_bid_menu_button):
@@ -14172,9 +14272,17 @@ func _refresh_score_sheet() -> void:
 
 
 func _get_planned_round(round_number: int, match_mode: String = FourPlayerSchedule.CLASSIC) -> Dictionary:
-	var plan := DuelSchedule.round_plan(match_mode, round_number) if DuelSchedule.is_duel(match_mode) else (TrioSchedule.round_plan(match_mode, round_number) if TrioSchedule.is_trio(match_mode) else FourPlayerSchedule.round_plan(match_mode, round_number))
+	var plan := WideSchedule.round_plan(match_mode, round_number) if WideSchedule.accepts(match_mode) else _get_small_scheduled_plan(match_mode, round_number)
 	if plan.is_empty():
 		return plan
+	return _decorate_scheduled_plan(plan)
+
+
+func _get_small_scheduled_plan(match_mode: String, round_number: int) -> Dictionary:
+	return DuelSchedule.round_plan(match_mode, round_number) if DuelSchedule.is_duel(match_mode) else (TrioSchedule.round_plan(match_mode, round_number) if TrioSchedule.is_trio(match_mode) else FourPlayerSchedule.round_plan(match_mode, round_number))
+
+
+func _decorate_scheduled_plan(plan: Dictionary) -> Dictionary:
 	var round_type := int(plan["round_type"])
 	var labels := ["ROUND_NORMAL", "ROUND_DARK", "ROUND_NO_TRUMP", "ROUND_GOLDEN", "ROUND_MISERE"]
 	var stage := FourPlayerSchedule.STAGES.find(round_type)
@@ -15148,8 +15256,8 @@ func _refresh_undo_vote_badges() -> void:
 		vote_badge.tooltip_text = "Согласен вернуть ход" if is_approved else "Не согласен вернуть ход"
 
 
-func _create_player_panels() -> void:
-	for player_index in PLAYER_NAMES.size():
+func _create_player_panels(total: int = 4) -> void:
+	for player_index in range(player_panels.size(), total):
 		var panel := PanelContainer.new()
 		_place_player_panel(panel, player_index)
 
@@ -15186,8 +15294,8 @@ func _create_player_panels() -> void:
 		player_panels.append(panel)
 
 
-func _create_trick_slots() -> void:
-	for player_index in PLAYER_NAMES.size():
+func _create_trick_slots(total: int = 4) -> void:
+	for player_index in range(trick_card_views.size(), total):
 		var card_view := CardView.new()
 		card_view.set_card_size(PhoneTable.TABLE_CARD if mobile_table_layout else Vector2(108.0, 132.0))
 		card_view.set_interactive(false, false)
@@ -15198,8 +15306,8 @@ func _create_trick_slots() -> void:
 		trick_card_views.append(card_view)
 
 
-func _create_bot_card_backs() -> void:
-	for player_index in range(1, PLAYER_NAMES.size()):
+func _create_bot_card_backs(total: int = 4) -> void:
+	for player_index in range(bot_card_back_holders.size() + 1, total):
 		var holder := Control.new()
 		holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		_place_bot_card_back_holder(holder, player_index)
@@ -15226,6 +15334,8 @@ func _create_bot_card_backs() -> void:
 
 
 func _place_bot_card_back_holder(holder: Control, player_index: int) -> void:
+	if player_index < 0 or player_index > 3:
+		return
 	if mobile_table_layout:
 		PhoneTable.backs(self, holder, player_index)
 		return
@@ -15242,6 +15352,9 @@ func _refresh_bot_card_backs() -> void:
 	for holder_index in bot_card_back_holders.size():
 		var holder := bot_card_back_holders[holder_index]
 		var player_index: int = holder_index + 1
+		if player_index >= game.players.size():
+			holder.visible = false
+			continue
 		var visible_card_count: int = mini(3, game.players[player_index].hand.size())
 		holder.visible = visible_card_count > 0
 
@@ -16222,7 +16335,7 @@ func _build_sticker_target_picker() -> void:
 	for player_index in range(seat_count):
 		if player_index == viewer_index:
 			continue
-		var target_name := game.players[player_index].display_name
+		var target_name := game.players[player_index].display_name if player_index < game.players.size() else tr("Игрок %d") % (player_index + 1)
 		if player_names_by_index.has(player_index):
 			target_name = str((player_names_by_index[player_index] as Dictionary).get("display_name", target_name))
 		var target_button := Button.new()
@@ -17159,6 +17272,8 @@ func _refresh_table_markers() -> void:
 
 
 func _place_table_marker(marker: PanelContainer, player_index: int, is_dealer: bool) -> void:
+	if player_index < 0 or player_index > 3:
+		return
 	if mobile_table_layout:
 		var viewport_size := get_viewport_rect().size
 		var middle := viewport_size.x * 0.5
@@ -17207,6 +17322,8 @@ func _place_table_marker(marker: PanelContainer, player_index: int, is_dealer: b
 
 
 func _place_player_panel(panel: PanelContainer, player_index: int) -> void:
+	if player_index < 0 or player_index > 3:
+		return
 	if mobile_table_layout:
 		PhoneTable.player(self, panel, player_index)
 		return
@@ -17222,6 +17339,10 @@ func _place_player_panel(panel: PanelContainer, player_index: int) -> void:
 
 
 func _place_trick_slot(panel: Control, player_index: int) -> void:
+	if player_index < 0 or player_index > 3:
+		return
+	if not mobile_table_layout and panel.has_method("set_card_size"):
+		panel.set_card_size(Vector2(108.0, 132.0))
 	if mobile_table_layout:
 		PhoneTable.trick(self, panel, player_index)
 		return
