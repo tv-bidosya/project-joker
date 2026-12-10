@@ -696,6 +696,7 @@ var loopback_network_test
 var steam_p2p_match
 var remote_enet_match
 var remote_lan_test_host := ""
+var remote_lan_saved_host := ""
 var remote_account_id := ""
 var remote_account_device_token := ""
 var remote_account_recovery_code := ""
@@ -2830,19 +2831,37 @@ func _is_lan_test_build() -> bool:
 	return OS.has_feature("turbo_lan_test") or OS.has_feature("trio_lan_test") or OS.has_feature("duel_lan_test") or OS.has_feature("wide_lan_test")
 
 
-func _get_remote_game_server_host() -> String:
-	if not _is_lan_test_build():
-		return REMOTE_GAME_SERVER_HOST
-	if not remote_lan_test_host.is_valid_ip_address() or ":" in remote_lan_test_host:
+func _validated_lan_host(value: String) -> String:
+	var host := value.strip_edges()
+	if not host.is_valid_ip_address() or ":" in host:
 		return ""
-	var parts := remote_lan_test_host.split(".")
+	var parts := host.split(".")
 	var first := int(parts[0])
 	var second := int(parts[1])
-	return remote_lan_test_host if first == 10 or (first == 172 and second >= 16 and second <= 31) or (first == 192 and second == 168) else ""
+	return host if first == 10 or (first == 172 and second >= 16 and second <= 31) or (first == 192 and second == 168) else ""
+
+
+func _get_remote_game_server_host() -> String:
+	return _validated_lan_host(remote_lan_test_host) if _is_lan_test_build() else REMOTE_GAME_SERVER_HOST
+
+
+func _prepare_remote_game_server_host() -> String:
+	var host := _get_remote_game_server_host()
+	if host.is_empty() or not _is_lan_test_build() or host == remote_lan_saved_host:
+		return host
+	# Room and device tokens belong to the selected test server, never to another address.
+	remote_enet_session_token = ""
+	remote_enet_saved_lobby_id = 0
+	remote_account_id = ""
+	remote_account_device_token = ""
+	remote_account_recovery_code = ""
+	remote_lan_saved_host = host
+	_save_persistent_settings()
+	return host
 
 
 func _on_connect_remote_enet_pressed() -> void:
-	var host := _get_remote_game_server_host()
+	var host := _prepare_remote_game_server_host()
 	if host.is_empty():
 		remote_enet_match._set_status(tr("REMOTE_LAN_TEST_ADDRESS"))
 		return
@@ -2854,7 +2873,7 @@ func _on_connect_remote_enet_pressed() -> void:
 	steam_p2p_main_table_presentation = false
 	remote_enet_match.account_avatar_index = configured_avatar_indices[HUMAN_PLAYER_INDEX] if configured_avatar_indices[HUMAN_PLAYER_INDEX] < BUILT_IN_AVATAR_COUNT else 0
 	remote_enet_match.start_client(
-		_get_remote_game_server_host(),
+		host,
 		REMOTE_GAME_SERVER_PORT,
 		configured_player_names[HUMAN_PLAYER_INDEX],
 		remote_enet_session_token,
@@ -8509,13 +8528,14 @@ func _format_reward_items(items: Array) -> String:
 func _on_connect_account_pressed() -> void:
 	if remote_enet_match == null:
 		return
-	if _get_remote_game_server_host().is_empty():
+	var host := _prepare_remote_game_server_host()
+	if host.is_empty():
 		if is_instance_valid(account_status_label):
 			account_status_label.text = tr("REMOTE_LAN_TEST_ADDRESS")
 		return
 	remote_enet_match.account_avatar_index = configured_avatar_indices[HUMAN_PLAYER_INDEX] if configured_avatar_indices[HUMAN_PLAYER_INDEX] < BUILT_IN_AVATAR_COUNT else 0
 	remote_enet_match.start_client(
-		_get_remote_game_server_host(),
+		host,
 		REMOTE_GAME_SERVER_PORT,
 		configured_player_names[HUMAN_PLAYER_INDEX],
 		remote_enet_session_token,
@@ -8540,9 +8560,10 @@ func _on_restore_account_pressed() -> void:
 	if recovery_id.is_empty() or recovery_code.is_empty():
 		account_status_label.text = tr("Введи ID аккаунта и полный код восстановления.")
 		return
+	var host := _prepare_remote_game_server_host()
 	remote_account_recovery_code = recovery_code
 	remote_enet_match.start_client(
-		_get_remote_game_server_host(),
+		host,
 		REMOTE_GAME_SERVER_PORT,
 		configured_player_names[HUMAN_PLAYER_INDEX],
 		"",
@@ -10681,10 +10702,19 @@ func _load_persistent_settings() -> void:
 	active_online_lobby_id = maxi(0, int(config.get_value("online", "active_lobby_id", 0)))
 	active_online_host_steam_id = maxi(0, int(config.get_value("online", "active_host_steam_id", 0)))
 	active_online_match_started = bool(config.get_value("online", "active_match_started", false))
-	remote_enet_session_token = str(config.get_value("online", "remote_session_token", ""))
-	remote_enet_saved_lobby_id = maxi(0, int(config.get_value("online", "remote_lobby_id", 0)))
-	remote_account_id = str(config.get_value("account", "account_id", ""))
-	remote_account_device_token = str(config.get_value("account", "device_token", ""))
+	if _is_lan_test_build():
+		remote_lan_saved_host = _validated_lan_host(str(config.get_value("lan_test", "host", "")))
+		remote_lan_test_host = remote_lan_saved_host
+		if not remote_lan_saved_host.is_empty():
+			remote_enet_session_token = str(config.get_value("lan_test", "session_token", ""))
+			remote_enet_saved_lobby_id = maxi(0, int(config.get_value("lan_test", "lobby_id", 0)))
+			remote_account_id = str(config.get_value("lan_test", "account_id", ""))
+			remote_account_device_token = str(config.get_value("lan_test", "device_token", ""))
+	else:
+		remote_enet_session_token = str(config.get_value("online", "remote_session_token", ""))
+		remote_enet_saved_lobby_id = maxi(0, int(config.get_value("online", "remote_lobby_id", 0)))
+		remote_account_id = str(config.get_value("account", "account_id", ""))
+		remote_account_device_token = str(config.get_value("account", "device_token", ""))
 	tutorial_enabled = bool(config.get_value("game", "tutorial_enabled", tutorial_enabled))
 	auto_turn_enabled = bool(config.get_value("game", "auto_turn_enabled", auto_turn_enabled))
 	var audio_defaults_are_current := int(config.get_value("audio", "defaults_version", 0)) >= AUDIO_DEFAULTS_VERSION
@@ -10760,10 +10790,18 @@ func _save_persistent_settings() -> void:
 	config.set_value("online", "active_lobby_id", active_online_lobby_id)
 	config.set_value("online", "active_host_steam_id", active_online_host_steam_id)
 	config.set_value("online", "active_match_started", active_online_match_started)
-	config.set_value("online", "remote_session_token", remote_enet_session_token)
-	config.set_value("online", "remote_lobby_id", remote_enet_saved_lobby_id)
-	config.set_value("account", "account_id", remote_account_id)
-	config.set_value("account", "device_token", remote_account_device_token)
+	if _is_lan_test_build():
+		if not remote_lan_saved_host.is_empty():
+			config.set_value("lan_test", "host", remote_lan_saved_host)
+			config.set_value("lan_test", "session_token", remote_enet_session_token)
+			config.set_value("lan_test", "lobby_id", remote_enet_saved_lobby_id)
+			config.set_value("lan_test", "account_id", remote_account_id)
+			config.set_value("lan_test", "device_token", remote_account_device_token)
+	else:
+		config.set_value("online", "remote_session_token", remote_enet_session_token)
+		config.set_value("online", "remote_lobby_id", remote_enet_saved_lobby_id)
+		config.set_value("account", "account_id", remote_account_id)
+		config.set_value("account", "device_token", remote_account_device_token)
 	config.set_value("display", "card_deck_style", card_deck_style)
 	config.set_value("display", "table_felt_theme", table_felt_theme)
 	config.set_value("display", "table_surround_theme", table_surround_theme)
