@@ -1,0 +1,22 @@
+config_version=5
+
+[application]
+config/name="Joker LAN Host"
+config/version="0.6.21.1"
+config/features=PackedStringArray("4.5", "GL Compatibility")
+config/use_custom_user_dir=true
+config/custom_user_dir_name="JokerLANHost-Preview"
+run/main_scene="res://Host.tscn"
+boot_splash/show_image=false
+boot_splash/bg_color=Color(0.039,0.078,0.137,1)
+run/max_fps=60
+
+[display]
+window/size/viewport_width=720
+window/size/viewport_height=540
+window/stretch/mode="canvas_items"
+window/dpi/allow_hidpi=true
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.039,0.078,0.137,1)
